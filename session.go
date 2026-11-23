@@ -27,7 +27,7 @@ const (
 	data
 	end
 	finish
-	openVPNAdvertisement
+	routeAdvertisement
 )
 
 type frame struct {
@@ -192,7 +192,7 @@ func writeFrame(w io.Writer, scratch []byte, f frame, ack uint64) error {
 	return writeAll(w, packet)
 }
 
-func readFrame(r io.Reader, header []byte, acceptOpenVPN bool) (frame, uint64, error) {
+func readFrame(r io.Reader, header []byte, maxAdvertisement uint32) (frame, uint64, error) {
 	if _, err := io.ReadFull(r, header); err != nil {
 		return frame{}, 0, err
 	}
@@ -204,9 +204,9 @@ func readFrame(r io.Reader, header []byte, acceptOpenVPN bool) (frame, uint64, e
 		if size == 0 || size > frameSize || seq == 0 {
 			return frame{}, 0, errors.New("invalid data frame")
 		}
-	case openVPNAdvertisement:
-		if !acceptOpenVPN || size > maxOpenVPNHint || seq != 0 {
-			return frame{}, 0, errors.New("invalid OpenVPN advertisement")
+	case routeAdvertisement:
+		if maxAdvertisement == 0 || size > maxAdvertisement || seq != 0 {
+			return frame{}, 0, errors.New("invalid route advertisement")
 		}
 	case pulse, end, finish:
 		if size != 0 || (kind == end) != (seq != 0) {
@@ -220,7 +220,7 @@ func readFrame(r io.Reader, header []byte, acceptOpenVPN bool) (frame, uint64, e
 	return f, binary.BigEndian.Uint64(header[9:17]), err
 }
 
-func (s *wireSession) applyFrame(conn net.Conn, f frame, ack uint64, client bool, openVPN *openVPNAddresses) error {
+func (s *wireSession) applyFrame(conn net.Conn, f frame, ack uint64, client bool, hints routeHints) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.link != conn || s.ctx.Err() != nil {
@@ -236,9 +236,13 @@ func (s *wireSession) applyFrame(conn net.Conn, f frame, ack uint64, client bool
 		s.acked = ack
 		s.notify()
 	}
-	if f.kind == openVPNAdvertisement {
-		if openVPN != nil {
-			openVPN.store(strings.Join(parseOpenVPNAddresses(string(f.body)), ","))
+	if f.kind == routeAdvertisement {
+		openVPN, bridge, _ := strings.Cut(string(f.body), "\n")
+		if hints.openVPN != nil {
+			hints.openVPN.store(strings.Join(parseLinkAddresses(openVPN), ","))
+		}
+		if hints.bridge != nil {
+			hints.bridge.store(strings.Join(parseLinkAddresses(bridge), ","))
 		}
 		return nil
 	}
@@ -261,15 +265,15 @@ func (s *wireSession) applyFrame(conn net.Conn, f frame, ack uint64, client bool
 	return nil
 }
 
-func (s *wireSession) readLink(conn net.Conn, client, acceptOpenVPN bool, openVPN *openVPNAddresses) error {
+func (s *wireSession) readLink(conn net.Conn, client bool, maxAdvertisement uint32, hints routeHints) error {
 	var header [frameHeaderSize]byte
 	for {
 		conn.SetReadDeadline(time.Now().Add(linkTimeout))
-		f, ack, err := readFrame(conn, header[:], acceptOpenVPN)
+		f, ack, err := readFrame(conn, header[:], maxAdvertisement)
 		if err != nil {
 			return err
 		}
-		if err := s.applyFrame(conn, f, ack, client, openVPN); err != nil {
+		if err := s.applyFrame(conn, f, ack, client, hints); err != nil {
 			return err
 		}
 	}
@@ -277,18 +281,18 @@ func (s *wireSession) readLink(conn net.Conn, client, acceptOpenVPN bool, openVP
 
 var errSessionComplete = errors.New("session complete")
 
-func (s *wireSession) writeLink(ctx context.Context, conn net.Conn, client bool, openVPN *openVPNAddresses) error {
+func (s *wireSession) writeLink(ctx context.Context, conn net.Conn, client bool, hints routeHints) error {
 	ticker := time.NewTicker(heartbeat)
 	defer ticker.Stop()
 	var cursor, lastAck uint64
 	ping := true
-	var lastAdvertisement string
+	var lastVPN, lastBridge string
 	advertised := false
 	packet := make([]byte, frameHeaderSize+frameSize)
 	for {
-		var openVPNChanged <-chan struct{}
+		var openVPNChanged, bridgeChanged <-chan struct{}
 		if !client {
-			openVPNChanged = openVPN.changed()
+			openVPNChanged, bridgeChanged = hints.openVPN.changed(), hints.bridge.changed()
 		}
 		s.mu.Lock()
 		if s.link != conn {
@@ -313,14 +317,19 @@ func (s *wireSession) writeLink(ctx context.Context, conn net.Conn, client bool,
 			}
 			return errSessionComplete
 		}
-		if !client && openVPN != nil {
-			value := openVPN.load()
-			if len(value) <= maxOpenVPNHint && (!advertised || value != lastAdvertisement) {
+		if !client && hints.openVPN != nil {
+			vpn, bridge := hints.openVPN.load(), hints.bridge.load()
+			if len(vpn) <= maxOpenVPNHint && len(bridge) <= maxOpenVPNHint &&
+				(!advertised || vpn != lastVPN || bridge != lastBridge) {
+				value := vpn
+				if hints.bridge != nil {
+					value += "\n" + bridge
+				}
 				conn.SetWriteDeadline(time.Now().Add(linkTimeout))
-				if err := writeFrame(conn, packet, frame{kind: openVPNAdvertisement, body: []byte(value)}, ack); err != nil {
+				if err := writeFrame(conn, packet, frame{kind: routeAdvertisement, body: []byte(value)}, ack); err != nil {
 					return err
 				}
-				lastAdvertisement, advertised = value, true
+				lastVPN, lastBridge, advertised = vpn, bridge, true
 				lastAck = ack
 			}
 		}
@@ -340,6 +349,7 @@ func (s *wireSession) writeLink(ctx context.Context, conn net.Conn, client bool,
 			return ctx.Err()
 		case <-changed:
 		case <-openVPNChanged:
+		case <-bridgeChanged:
 		case <-ticker.C:
 			ping = true
 		}
@@ -381,17 +391,26 @@ func closeLink(conn net.Conn) {
 	conn.Close()
 }
 
-func (s *wireSession) runLink(conn *tls.Conn, client bool, openVPN *openVPNAddresses) error {
+func (s *wireSession) runLink(conn *tls.Conn, client bool, hints routeHints) error {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	defer closeLink(conn)
-	withOpenVPN := conn.ConnectionState().NegotiatedProtocol == openVPNProtocol
-	if !withOpenVPN {
-		openVPN = nil
+	var maxAdvertisement uint32
+	switch conn.ConnectionState().NegotiatedProtocol {
+	case routeHintsProtocol:
+		maxAdvertisement = 2*maxOpenVPNHint + 1
+	case openVPNProtocol:
+		maxAdvertisement = maxOpenVPNHint
+		hints.bridge = nil
+	default:
+		hints = routeHints{}
+	}
+	if !client {
+		maxAdvertisement = 0
 	}
 	results := make(chan error, 2)
-	go func() { results <- s.readLink(conn, client, client && withOpenVPN, openVPN) }()
-	go func() { results <- s.writeLink(ctx, conn, client, openVPN) }()
+	go func() { results <- s.readLink(conn, client, maxAdvertisement, hints) }()
+	go func() { results <- s.writeLink(ctx, conn, client, hints) }()
 	var err error
 	select {
 	case err = <-results:

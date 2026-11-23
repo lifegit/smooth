@@ -19,18 +19,23 @@ import (
 )
 
 const (
-	openVPNProtocol = "smooth-openvpn/1"
-	openVPNFile     = "openvpn-addresses"
-	maxOpenVPNHint  = 512
+	openVPNProtocol    = "smooth-openvpn/1"
+	routeHintsProtocol = "smooth-route-hints/1"
+	openVPNFile        = "openvpn-addresses"
+	maxOpenVPNHint     = 512
 )
 
-type openVPNAddresses struct {
+type routeHints struct {
+	openVPN, bridge *linkAddresses
+}
+
+type linkAddresses struct {
 	mu     sync.Mutex
 	value  string // a comma-separated list of IPs
 	events networkChanges
 }
 
-func (a *openVPNAddresses) load() string {
+func (a *linkAddresses) load() string {
 	if a == nil {
 		return ""
 	}
@@ -39,7 +44,7 @@ func (a *openVPNAddresses) load() string {
 	return a.value
 }
 
-func (a *openVPNAddresses) store(value string) {
+func (a *linkAddresses) store(value string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.value != value {
@@ -48,14 +53,14 @@ func (a *openVPNAddresses) store(value string) {
 	}
 }
 
-func (a *openVPNAddresses) changed() <-chan struct{} {
+func (a *linkAddresses) changed() <-chan struct{} {
 	if a == nil {
 		return nil
 	}
 	return a.events.changed()
 }
 
-func parseOpenVPNAddresses(value string) []string {
+func parseLinkAddresses(value string) []string {
 	var addresses []string
 	for _, field := range strings.Split(value, ",") {
 		ip, err := netip.ParseAddr(field)
@@ -136,10 +141,10 @@ func runningOpenVPNAddresses(parent context.Context) string {
 			}
 		}
 	}
-	return strings.Join(parseOpenVPNAddresses(strings.Join(addresses, ",")), ",")
+	return strings.Join(parseLinkAddresses(strings.Join(addresses, ",")), ",")
 }
 
-func watchOpenVPN(ctx context.Context, addresses *openVPNAddresses, hostDir string, changes *networkChanges) {
+func watchRouteHints(ctx context.Context, hints routeHints, hostDir string, changes *networkChanges) {
 	ticker := time.NewTicker(upgradeInterval)
 	defer ticker.Stop()
 	networkChanged := changes.changed()
@@ -151,9 +156,10 @@ func watchOpenVPN(ctx context.Context, addresses *openVPNAddresses, hostDir stri
 		case <-networkChanged:
 			networkChanged = changes.changed()
 		}
+		hints.bridge.store(thunderboltAddresses())
 		next := runningOpenVPNAddresses(ctx)
-		if next != addresses.load() {
-			addresses.store(next)
+		if next != hints.openVPN.load() {
+			hints.openVPN.store(next)
 			savePairedOpenVPN(hostDir, next)
 		}
 	}
@@ -183,5 +189,5 @@ func pairedOpenVPN(dir string) string {
 	if err != nil || len(data) > maxOpenVPNHint {
 		return ""
 	}
-	return strings.Join(parseOpenVPNAddresses(strings.TrimSpace(string(data))), ",")
+	return strings.Join(parseLinkAddresses(strings.TrimSpace(string(data))), ",")
 }

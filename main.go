@@ -260,14 +260,19 @@ func run(ctx context.Context, args []string) error {
 	}
 	dir := flags.String("dir", defaultDir, dirHelp)
 	var port, vpn, tailscale, lan, sshPort, rustdeskPort, order *string
+	var traceDiscovery, requestLocalNetwork bool
 	if mode == "host" || mode == "client" || mode == "proxy-ssh" {
 		port = flags.String("port", gatewayPort, "host gateway TCP port")
 	}
 	if mode == "client" {
+		if runtime.GOOS == "darwin" {
+			flags.BoolVar(&requestLocalNetwork, "request-local-network", false, "check local network access at startup")
+		}
 		sshPort = flags.String("ssh-port", "2222", "local SSH listener port (0 disables it)")
 		rustdeskPort = flags.String("rustdesk-port", "2223", "local RustDesk listener port")
 	}
 	if mode == "client" || mode == "proxy-ssh" {
+		flags.BoolVar(&traceDiscovery, "trace-discovery", os.Getenv("SMOOTH_TRACE_DISCOVERY") == "1", "log discovery replies and connection attempts")
 		order = flags.String("priority", defaultPriority, "comma-separated paths to try in order")
 		lan = flags.String("lan", "", "optional host LAN IPv4 for networks blocking discovery")
 		vpn = flags.String("openvpn", "", "host OpenVPN IP or DNS name")
@@ -338,14 +343,15 @@ func run(ctx context.Context, args []string) error {
 			}
 		}()
 		log.Printf("host listening on TCP %s and UDP %s", *port, discoveryPort)
-		openVPN := &openVPNAddresses{}
+		hints := routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}}
 		initial := runningOpenVPNAddresses(ctx)
-		openVPN.store(initial)
+		hints.openVPN.store(initial)
+		hints.bridge.store(thunderboltAddresses())
 		savePairedOpenVPN(*dir, initial)
 		watchCtx, stopWatch := context.WithCancel(ctx)
 		defer stopWatch()
-		go watchOpenVPN(watchCtx, openVPN, *dir, startNetworkChanges(watchCtx))
-		sessions := &hostSessions{byID: make(map[sessionID]*hostSession), statusDir: statusDir, openVPN: openVPN}
+		go watchRouteHints(watchCtx, hints, *dir, startNetworkChanges(watchCtx))
+		sessions := &hostSessions{byID: make(map[sessionID]*hostSession), statusDir: statusDir, hints: hints}
 		defer sessions.close()
 		return accept(ctx, listener, 2*maxSessions, func(conn net.Conn) { serveHost(conn, config, sessions) })
 	}
@@ -384,11 +390,11 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 
-	openVPN := &openVPNAddresses{}
-	openVPN.store(pairedOpenVPN(*dir))
+	hints := routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}}
+	hints.openVPN.store(pairedOpenVPN(*dir))
 	routes := routeConfig{
 		tls: config, port: *port, lan: *lan, remote: remote, priority: priority,
-		statusDir: statusDir, openVPN: openVPN, network: startNetworkChanges(ctx),
+		statusDir: statusDir, hints: hints, network: startNetworkChanges(ctx), traceDiscovery: traceDiscovery,
 	}
 	if mode == "proxy-ssh" {
 		app := application{os.Stdin, os.Stdout, os.Stdout.Close, os.Stdin.Close}
@@ -436,6 +442,9 @@ func run(ctx context.Context, args []string) error {
 				}
 			})
 		}(listener)
+	}
+	if requestLocalNetwork {
+		go routes.checkLocalNetwork(ctx)
 	}
 	err = <-failures
 	cancel()

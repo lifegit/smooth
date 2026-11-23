@@ -121,7 +121,7 @@ func TestSessionSurvivesUpgradeAndBlackhole(t *testing.T) {
 	t.Cleanup(func() { services[1] = original })
 
 	sessions := &hostSessions{
-		byID: make(map[sessionID]*hostSession), statusDir: t.TempDir(), openVPN: &openVPNAddresses{},
+		byID: make(map[sessionID]*hostSession), statusDir: t.TempDir(), hints: routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}},
 	}
 	lower := testGateway(t, "127.0.0.1:0", hostTLS, sessions, new(atomic.Int32))
 	reserved := tcpListener(t, "127.0.0.1:0")
@@ -139,7 +139,7 @@ func TestSessionSurvivesUpgradeAndBlackhole(t *testing.T) {
 		tls:       clientTLS,
 		port:      higherPort,
 		remote:    []path{{kind: "tailscale", address: lower.Addr().String()}},
-		openVPN:   &openVPNAddresses{},
+		hints:     routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}},
 		network:   &networkChanges{},
 		priority:  []string{"openvpn", "tailscale"},
 		statusDir: sessions.statusDir,
@@ -152,9 +152,20 @@ func TestSessionSurvivesUpgradeAndBlackhole(t *testing.T) {
 	waitForStatus(t, sessions.statusDir, hostRole, "connected", "tailscale")
 	checkTransfer(t, client, serviceConn, []byte("on fallback"))
 
+	bridgeChanged := routes.hints.bridge.changed()
+	sessions.hints.bridge.store("10.253.254.1")
+	select {
+	case <-bridgeChanged:
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive the Host bridge address over the active TLS link")
+	}
+	if got := routes.hints.bridge.load(); got != "10.253.254.1" {
+		t.Fatalf("advertised Host bridge address = %q", got)
+	}
+
 	drop := new(atomic.Int32)
 	higher := testGateway(t, higherAddress, hostTLS, sessions, drop)
-	sessions.openVPN.store(higherIP)
+	sessions.hints.openVPN.store(higherIP)
 	waitForGateway(t, sessions, higherAddress)
 	waitForStatus(t, routes.statusDir, clientRole, "connected", "openvpn")
 	waitForStatus(t, sessions.statusDir, hostRole, "connected", "openvpn")

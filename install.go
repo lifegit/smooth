@@ -43,6 +43,7 @@ func installedCredentials(role string) string {
 type autostartConfig struct {
 	role, account, home      string
 	binary, credentials, log string
+	app                      string
 	label, domain, plist     string
 	uid, gid                 int
 }
@@ -67,6 +68,7 @@ func runInstall(ctx context.Context, args []string) error {
 	usage := func() {
 		fmt.Fprintln(os.Stderr, "Usage: install [host|client] [-dir credentials]\n       install disable <host|client>")
 		fmt.Fprintln(os.Stderr, "Without arguments, choose the action and role in the terminal.")
+		fmt.Fprintln(os.Stderr, "Client option: -signing-identity NAME (defaults to ad hoc signing).")
 		fmt.Fprintln(os.Stderr, "On macOS, host starts at boot and client starts at login. Installing the global smooth command requires administrator access.")
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
@@ -107,10 +109,14 @@ func runInstall(ctx context.Context, args []string) error {
 		defaultDir = hostDirName
 	}
 	source := defaultDir
+	signingIdentity := "-"
 	flags := flag.NewFlagSet("install "+action+" "+role, flag.ContinueOnError)
 	flags.Usage = usage
 	if action == "enable" {
 		flags.StringVar(&source, "dir", defaultDir, "credential directory to install")
+		if role == clientRole {
+			flags.StringVar(&signingIdentity, "signing-identity", "-", "macOS codesigning identity")
+		}
 	}
 	if err := flags.Parse(args[2:]); err != nil {
 		return err
@@ -129,12 +135,17 @@ func runInstall(ctx context.Context, args []string) error {
 	if action == "disable" {
 		return config.disable(ctx)
 	}
-	if flags.NFlag() == 0 {
+	dirSpecified := false
+	flags.Visit(func(f *flag.Flag) { dirSpecified = dirSpecified || f.Name == "dir" })
+	if !dirSpecified {
 		if _, err := os.Stat(source); errors.Is(err, os.ErrNotExist) {
 			source = config.credentials
 		}
 	}
-	return config.enable(ctx, source)
+	if role == clientRole && strings.TrimSpace(signingIdentity) == "" {
+		return errors.New("signing identity must not be empty")
+	}
+	return config.enable(ctx, source, signingIdentity)
 }
 
 func sudoInstall(ctx context.Context, args ...string) error {
@@ -156,9 +167,10 @@ func newAutostartConfig(ctx context.Context, role string) (autostartConfig, erro
 		if err != nil {
 			return autostartConfig{}, err
 		}
-		label := "local.smooth.client"
+		label := clientBundleID
+		app := filepath.Join(home, "Applications", clientAppName)
 		return autostartConfig{
-			role: role, home: home, binary: installedCommand,
+			role: role, home: home, binary: clientAppExecutable(app), app: app,
 			credentials: installedClientCredentials(home), log: filepath.Join(home, "Library", "Logs", "Smooth", "client.log"),
 			label: label, domain: "gui/" + strconv.Itoa(os.Getuid()),
 			plist: filepath.Join(home, "Library", "LaunchAgents", label+".plist"),
@@ -212,12 +224,20 @@ func (c autostartConfig) plistContents() []byte {
 		tag(text)
 	}
 	value("Label", c.label)
+	if c.role == clientRole {
+		b.WriteString("<key>AssociatedBundleIdentifiers</key><array>\n")
+		tag(clientBundleID)
+		b.WriteString("</array>\n")
+	}
 	if c.account != "" {
 		value("UserName", c.account)
 	}
 	b.WriteString("<key>ProgramArguments</key><array>\n")
 	for _, arg := range []string{c.binary, c.role, "-dir", c.credentials} {
 		tag(arg)
+	}
+	if c.role == clientRole {
+		tag("-request-local-network")
 	}
 	b.WriteString("</array>\n<key>RunAtLoad</key><true/>\n<key>EnvironmentVariables</key><dict>\n")
 	value("HOME", c.home)
@@ -288,12 +308,17 @@ func installGlobalCommand(ctx context.Context) error {
 	return installFile(installedCommand, 0755, 0, 0, bytes.NewReader(current))
 }
 
-func (c autostartConfig) enable(ctx context.Context, source string) error {
+func (c autostartConfig) enable(ctx context.Context, source, signingIdentity string) error {
 	if _, err := tlsConfig(source, c.role == hostRole); err != nil {
 		return fmt.Errorf("read credentials from %s: %w", source, err)
 	}
 	if err := installGlobalCommand(ctx); err != nil {
 		return err
+	}
+	if c.role == clientRole {
+		if err := installClientApp(ctx, c.app, signingIdentity); err != nil {
+			return err
+		}
 	}
 	for _, dir := range []string{filepath.Dir(c.credentials), filepath.Dir(c.plist)} {
 		if err := os.MkdirAll(dir, 0755); err != nil {

@@ -20,7 +20,7 @@ Client 上的 smooth 负责选路，Host 上的 smooth 负责把连接交给对�
 
 | 默认顺序 | `-priority` 参数值 | 启用方式 |
 | --- | --- | --- |
-| 1. 雷电 | `thunderbolt` | 两台 Mac 启用「Thunderbolt 网桥」，插线后自动发现。 |
+| 1. 雷电 | `thunderbolt` | 两台 Mac 启用「Thunderbolt 网桥」，插线后用 UDP 广播发现。已有会话时，也可用 Host 通过该会话报告的雷电网桥地址。 |
 | 2. 局域网 | `lan` | 同一 IPv4 局域网自动发现。广播受限时，加`-lan IP` (填 host 的当前局域网 IP)。 |
 | 3. OpenVPN | `openvpn` | 两端先连上可互访的 VPN。Host 上的 Tunnelblick 地址可自动发现，也可用 `-openvpn IP` 手动指定。 |
 | 4. Tailscale | `tailscale` | 两端连上可互访的 tailnet。客户端从配对目录读取地址，无需加参数。 |
@@ -41,7 +41,7 @@ Client 上的 smooth 负责选路，Host 上的 smooth 负责把连接交给对�
 | OpenVPN | 雷电、局域网 |
 | Tailscale | 雷电、局域网、OpenVPN |
 
-macOS 网卡状态或 IP 地址变化、Host 报告新的 OpenVPN 地址都会触发升级探测。另每 15 秒补查一次。
+macOS 网卡状态或 IP 地址变化、Host 报告新的雷电或 OpenVPN 地址都会触发升级探测。另每 15 秒补查一次。
 
 ### 链路降级
 
@@ -91,7 +91,7 @@ GOOS=darwin GOARCH=arm64 go build -o smooth-apple .
 
 凭据：
 - **Host** 开机启动。凭据从 `.host/` 自动复制到 `/Library/Application Support/Smooth/.host/`。
-- **Client** 登录后启动。凭据从 `.client/` 自动复制到 `~/Library/Application Support/Smooth/.client/`。
+- **Client** 登录后从 `~/Applications/Smooth.app` 启动。启动时主动检查本地网络。macOS 弹出权限提示时，允许 Smooth 访问本地网络。凭据自动复制到 `~/Library/Application Support/Smooth/.client/`。
 
 
 ## Client 客户端

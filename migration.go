@@ -105,7 +105,7 @@ type hostSessions struct {
 	byID      map[sessionID]*hostSession
 	statusDir string
 	cleanup   sync.WaitGroup
-	openVPN   *openVPNAddresses
+	hints     routeHints
 }
 
 func (h *hostSessions) findOrCreate(req attachRequest) (*hostSession, byte) {
@@ -182,7 +182,7 @@ func (h *hostSessions) handle(peer *tls.Conn) {
 	}
 	if err := writeAll(peer, []byte{sessionAccepted}); err == nil {
 		peer.SetDeadline(time.Time{})
-		if errors.Is(s.runLink(peer, false, h.openVPN), errSessionComplete) {
+		if errors.Is(s.runLink(peer, false, h.hints), errSessionComplete) {
 			s.cancel()
 			return
 		}
@@ -211,19 +211,25 @@ func (h *hostSessions) trackLegacy(peer net.Conn, service string) *sessionStatus
 }
 
 type routeConfig struct {
-	tls       *tls.Config
-	port, lan string
-	remote    []path
-	priority  []string
-	statusDir string
-	openVPN   *openVPNAddresses
-	network   *networkChanges
+	tls            *tls.Config
+	port, lan      string
+	remote         []path
+	priority       []string
+	statusDir      string
+	hints          routeHints
+	network        *networkChanges
+	traceDiscovery bool
 }
 
 func (r routeConfig) candidates(kind string) []path {
 	var candidates []path
 	if kind == "thunderbolt" || kind == "lan" {
-		candidates = localPaths(kind, r.port)
+		candidates = localPaths(kind, r.port, r.traceDiscovery)
+	}
+	if kind == "thunderbolt" && len(candidates) == 0 {
+		if addresses := r.hints.bridge.load(); addresses != "" {
+			candidates = advertisedBridgePaths(links(), addresses, r.port)
+		}
 	}
 	if kind == "lan" && r.lan != "" {
 		candidates = append(candidates, manualLANPaths(r.lan, r.port)...)
@@ -234,7 +240,7 @@ func (r routeConfig) candidates(kind string) []path {
 		}
 	}
 	if kind == "openvpn" && len(candidates) == 0 {
-		for _, address := range parseOpenVPNAddresses(r.openVPN.load()) {
+		for _, address := range parseLinkAddresses(r.hints.openVPN.load()) {
 			candidates = append(candidates, path{kind: kind, address: net.JoinHostPort(address, r.port)})
 		}
 	}
@@ -243,7 +249,7 @@ func (r routeConfig) candidates(kind string) []path {
 
 func reportsLinkStatus(conn *tls.Conn) bool {
 	protocol := conn.ConnectionState().NegotiatedProtocol
-	return protocol == linkStatusProtocol || protocol == openVPNProtocol
+	return protocol == linkStatusProtocol || protocol == openVPNProtocol || protocol == routeHintsProtocol
 }
 
 func attachRemote(ctx context.Context, conn *tls.Conn, req attachRequest, kind string) error {
@@ -292,6 +298,11 @@ func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit in
 		if len(candidates) == 0 {
 			continue
 		}
+		if r.traceDiscovery {
+			for _, candidate := range candidates {
+				log.Printf("probe %s: TCP/TLS to %s", kind, candidate.address)
+			}
+		}
 		conn, chosen, err := choosePath(ctx, candidates, r.tls)
 		if err == nil {
 			req.generation++
@@ -303,6 +314,9 @@ func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit in
 			if errors.Is(err, errSessionMissing) {
 				return nil, path{}, 0, err
 			}
+		}
+		if r.traceDiscovery {
+			log.Printf("probe %s failed: %v", kind, err)
 		}
 		lastErr = fmt.Errorf("%s: %w", kind, err)
 	}
@@ -337,7 +351,7 @@ func (r routeConfig) serve(ctx context.Context, app application, service service
 		log.Printf("%s via %s %s", service.name, chosen.kind, chosen.address)
 		done := make(chan error, 1)
 		go func(link *tls.Conn) {
-			err := s.runLink(link, true, r.openVPN)
+			err := s.runLink(link, true, r.hints)
 			s.detach(link)
 			done <- err
 		}(conn)
@@ -358,7 +372,8 @@ func (r routeConfig) monitor(ctx context.Context, req *attachRequest, rank int, 
 	ticker := time.NewTicker(upgradeInterval)
 	defer ticker.Stop()
 	networkChanged := r.network.changed()
-	openVPNChanged := r.openVPN.changed()
+	openVPNChanged := r.hints.openVPN.changed()
+	bridgeChanged := r.hints.bridge.changed()
 	for {
 		select {
 		case <-ctx.Done():
@@ -372,7 +387,9 @@ func (r routeConfig) monitor(ctx context.Context, req *attachRequest, rank int, 
 		case <-networkChanged:
 			networkChanged = r.network.changed()
 		case <-openVPNChanged:
-			openVPNChanged = r.openVPN.changed()
+			openVPNChanged = r.hints.openVPN.changed()
+		case <-bridgeChanged:
+			bridgeChanged = r.hints.bridge.changed()
 		case <-ticker.C:
 		}
 

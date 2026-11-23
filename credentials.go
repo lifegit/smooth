@@ -101,7 +101,7 @@ func tlsConfig(dir string, host bool) (*tls.Config, error) {
 	config := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{openVPNProtocol, linkStatusProtocol},
+		NextProtos:   []string{routeHintsProtocol, openVPNProtocol, linkStatusProtocol},
 	}
 	if host {
 		config.ClientAuth = tls.RequireAndVerifyClientCert
