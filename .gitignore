@@ -1,0 +1,15 @@
+# Pairing credentials
+/.host/
+/.client/
+key.pem
+
+# Build outputs
+/smooth
+/smooth-apple
+/smooth-intel
+/smooth-android-arm64
+/smooth-linux
+/smooth.exe
+
+# macOS
+.DS_Store
