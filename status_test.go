@@ -15,7 +15,7 @@ func waitForStatus(t *testing.T, dir, role, state, link string) {
 	for time.Now().Before(deadline) {
 		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
-			row, ok := readSessionSnapshot(filepath.Join(dir, entry.Name()), time.Now())
+			row, ok := readSessionSnapshot(filepath.Join(dir, entry.Name()))
 			if ok && row.Role == role && row.State == state && row.Link == link {
 				return
 			}
@@ -27,24 +27,17 @@ func waitForStatus(t *testing.T, dir, role, state, link string) {
 
 func TestStatusCountsLiveSessions(t *testing.T) {
 	dir := t.TempDir()
-	ssh := startSessionStatus(dir, sessionID{1}, clientRole, "ssh")
+	ssh := startSessionStatus(dir, sessionID{1}, clientRole, "22")
 	defer ssh.close()
 	ssh.update("connected", path{kind: "lan", address: "127.0.0.1:42181"})
 
-	rd := startSessionStatus(dir, sessionID{1}, hostRole, "rustdesk")
+	rd := startSessionStatus(dir, sessionID{1}, hostRole, "21118")
 	defer rd.close()
 	rd.update("reconnecting", path{})
 
-	stale, err := os.ReadFile(ssh.file)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Stale snapshot with dead PID (0) should be ignored and cleaned up.
 	stalePath := filepath.Join(dir, "stale.json")
-	if err := os.WriteFile(stalePath, stale, 0600); err != nil {
-		t.Fatal(err)
-	}
-	expired := time.Now().Add(-2 * statusLifetime)
-	if err := os.Chtimes(stalePath, expired, expired); err != nil {
+	if err := os.WriteFile(stalePath, []byte(`{"PID":0,"ID":"0102030405060708090a0b0c","Role":"client","Service":"22","State":"connected"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,9 +45,12 @@ func TestStatusCountsLiveSessions(t *testing.T) {
 	if err := printSessionStatus(&output, dir); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Sessions: 2 (host: 1, client: 1)", "ssh", "rustdesk", "connected", "lan", "127.0.0.1:42181", "reconnecting"} {
+	for _, want := range []string{"Sessions: 2 (host: 1, client: 1)", "22", "21118", "connected", "lan", "127.0.0.1:42181", "reconnecting"} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("missing %q in output:\n%s", want, output.String())
 		}
+	}
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale snapshot to be removed")
 	}
 }

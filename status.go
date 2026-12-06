@@ -11,12 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
-	"time"
-)
-
-const (
-	statusHeartbeat = 2 * time.Second
-	statusLifetime  = 6 * statusHeartbeat
 )
 
 const (
@@ -25,6 +19,7 @@ const (
 )
 
 type sessionSnapshot struct {
+	PID     int
 	ID      string
 	Role    string
 	Service string
@@ -36,7 +31,6 @@ type sessionSnapshot struct {
 type sessionStatus struct {
 	dir, file string
 	row       sessionSnapshot
-	done      chan struct{}
 }
 
 func sessionStatusDir() (string, error) {
@@ -59,11 +53,9 @@ func startSessionStatus(dir string, id sessionID, role, service string) *session
 	s := &sessionStatus{
 		dir:  dir,
 		file: filepath.Join(dir, role+"-"+key+".json"),
-		row:  sessionSnapshot{ID: key, Role: role, Service: service},
-		done: make(chan struct{}),
+		row:  sessionSnapshot{PID: os.Getpid(), ID: key, Role: role, Service: service},
 	}
 	s.update("connecting", path{})
-	go s.keepAlive()
 	return s
 }
 
@@ -81,39 +73,24 @@ func (s *sessionStatus) update(state string, route path) {
 	}
 }
 
-func (s *sessionStatus) keepAlive() {
-	ticker := time.NewTicker(statusHeartbeat)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.done:
-			return
-		case now := <-ticker.C:
-			// Refresh liveness without rewriting the snapshot.
-			os.Chtimes(s.file, now, now)
-		}
-	}
-}
-
 func (s *sessionStatus) close() {
 	if s != nil {
-		close(s.done)
 		os.Remove(s.file)
 	}
 }
 
-func readSessionSnapshot(file string, now time.Time) (sessionSnapshot, bool) {
+func readSessionSnapshot(file string) (sessionSnapshot, bool) {
 	f, err := os.Open(file)
 	if err != nil {
 		return sessionSnapshot{}, false
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || now.Sub(info.ModTime()) > statusLifetime {
-		return sessionSnapshot{}, false
-	}
 	var row sessionSnapshot
 	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&row); err != nil {
+		return sessionSnapshot{}, false
+	}
+	if !processAlive(row.PID) {
+		_ = os.Remove(file)
 		return sessionSnapshot{}, false
 	}
 	if row.Role == "" {
@@ -123,14 +100,14 @@ func readSessionSnapshot(file string, now time.Time) (sessionSnapshot, bool) {
 }
 
 type aliasSnapshot struct {
+	PID      int
 	Hostname string
 	Loopback string
 	Mode     string
 }
 
 type aliasStatus struct {
-	dir, file string
-	done      chan struct{}
+	file string
 }
 
 func startAliasStatus(dir, hostname, loopback, mode string) *aliasStatus {
@@ -141,57 +118,42 @@ func startAliasStatus(dir, hostname, loopback, mode string) *aliasStatus {
 		return nil
 	}
 	file := filepath.Join(dir, "alias.json")
-	data, err := json.Marshal(aliasSnapshot{Hostname: hostname, Loopback: loopback, Mode: mode})
+	data, err := json.Marshal(aliasSnapshot{PID: os.Getpid(), Hostname: hostname, Loopback: loopback, Mode: mode})
 	if err != nil {
 		return nil
 	}
 	if err := writePrivateFile(dir, file, data); err != nil {
 		return nil
 	}
-	s := &aliasStatus{dir: dir, file: file, done: make(chan struct{})}
-	go func() {
-		ticker := time.NewTicker(statusHeartbeat)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.done:
-				return
-			case now := <-ticker.C:
-				os.Chtimes(s.file, now, now)
-			}
-		}
-	}()
-	return s
+	return &aliasStatus{file: file}
 }
 
 func (s *aliasStatus) close() {
 	if s != nil {
-		close(s.done)
 		os.Remove(s.file)
 	}
 }
 
-func readAliasSnapshot(dir string, now time.Time) (aliasSnapshot, bool) {
+func readAliasSnapshot(dir string) (aliasSnapshot, bool) {
 	file := filepath.Join(dir, "alias.json")
 	f, err := os.Open(file)
 	if err != nil {
 		return aliasSnapshot{}, false
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || now.Sub(info.ModTime()) > statusLifetime {
-		return aliasSnapshot{}, false
-	}
 	var snap aliasSnapshot
 	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&snap); err != nil {
+		return aliasSnapshot{}, false
+	}
+	if !processAlive(snap.PID) {
+		_ = os.Remove(file)
 		return aliasSnapshot{}, false
 	}
 	return snap, snap.Hostname != "" && snap.Loopback != ""
 }
 
 func printSessionStatus(out io.Writer, dir string) error {
-	now := time.Now()
-	if snap, ok := readAliasSnapshot(dir, now); ok {
+	if snap, ok := readAliasSnapshot(dir); ok {
 		mode := snap.Mode
 		if mode == "" {
 			mode = "transparent"
@@ -210,7 +172,7 @@ func printSessionStatus(out io.Writer, dir string) error {
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == "alias.json" {
 			continue
 		}
-		if row, ok := readSessionSnapshot(filepath.Join(dir, entry.Name()), now); ok {
+		if row, ok := readSessionSnapshot(filepath.Join(dir, entry.Name())); ok {
 			rows = append(rows, row)
 			if row.Role == hostRole {
 				hostCount++

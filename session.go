@@ -16,8 +16,8 @@ const (
 	frameSize       = 32 * 1024
 	frameHeaderSize = 21
 	frameWindow     = 64
-	heartbeat       = time.Second
-	linkTimeout     = 4 * heartbeat
+	heartbeat       = 3 * time.Second
+	linkTimeout     = 8 * time.Second
 	resumeTimeout   = 60 * time.Second
 	hostRetention   = 75 * time.Second
 )

@@ -16,10 +16,9 @@ import (
 )
 
 const (
-	sessionMarker   = 0x80
-	smoothProtocol  = "smooth/2"
-	maxSessions     = 128
-	upgradeInterval = 15 * time.Second
+	sessionMarker  = 0x80
+	smoothProtocol = "smooth/2"
+	maxSessions    = 128
 )
 
 const (
@@ -232,24 +231,6 @@ func (r routeConfig) awdlRank() int {
 	return -1
 }
 
-func (r routeConfig) needsPeriodicProbe(rank int) bool {
-	if rank <= 0 {
-		return false
-	}
-	bonjour := r.discovery != nil && r.discovery.bonjourActive()
-	for _, kind := range r.priority[:rank] {
-		switch kind {
-		case "openvpn":
-			return true
-		case "thunderbolt", "lan":
-			if !bonjour {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (r routeConfig) candidates(kind string) []path {
 	var candidates []path
 	seen := make(map[string]bool)
@@ -450,15 +431,8 @@ func (r routeConfig) serve(ctx context.Context, app application, targetPort uint
 	}
 }
 
-// Probe better paths on network/discovery changes, and periodically only when
-// a higher-priority link is not event-driven (e.g. openvpn or non-Bonjour LAN).
+// Probe better paths purely on network, discovery, and peer route-hint events.
 func (r routeConfig) monitor(ctx context.Context, req *attachRequest, rank int, done <-chan error, status *sessionStatus) (*tls.Conn, path, int, error) {
-	var tickerC <-chan time.Time
-	if r.needsPeriodicProbe(rank) {
-		ticker := time.NewTicker(upgradeInterval)
-		defer ticker.Stop()
-		tickerC = ticker.C
-	}
 	networkChanged := r.network.changed()
 	discoveryChanged := r.discovery.changed()
 	openVPNChanged := r.hints.openVPN.changed()
@@ -481,7 +455,6 @@ func (r routeConfig) monitor(ctx context.Context, req *attachRequest, rank int, 
 			openVPNChanged = r.hints.openVPN.changed()
 		case <-bridgeChanged:
 			bridgeChanged = r.hints.bridge.changed()
-		case <-tickerC:
 		}
 
 		if rank == 0 {

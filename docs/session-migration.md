@@ -30,7 +30,7 @@
 
 ## 3. 断线检测与降级重连
 
-- **心跳保活**：`writeLink` 每 `1s` 发送心跳帧 `pulse`，`readLink` 设定 `4s` 读超时（`linkTimeout`），即使出现网络黑洞（无 TCP RST/FIN）也能在 4 秒内发现断链。
+- **心跳保活**：`writeLink` 每 `3s` 发送心跳帧 `pulse`，`readLink` 设定 `8s` 读超时（`linkTimeout`），即使出现网络黑洞（无 TCP RST/FIN）也能在 8 秒内发现断链。
 - **降级恢复**：当前链路断开后，Client 进入 `reconnect()`，在 `resumeTimeout`（60 秒）内按 `-priority` 从头循环尝试所有链路；Host 侧对断链会话保留 `hostRetention`（75 秒）。在窗口内连上任意可用链路后即可恢复原会话并补发未确认数据。
 
 ---

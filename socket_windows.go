@@ -8,3 +8,7 @@ func configureSocket(fd uintptr, _ int, ipv6, broadcast bool) error {
 	}
 	return nil
 }
+
+func processAlive(pid int) bool {
+	return pid > 0
+}

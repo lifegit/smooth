@@ -80,12 +80,11 @@ stateDiagram-v2
 
 ---
 
-## 5. 定时轮询收窄策略
+## 5. 纯事件驱动（零后台轮询）
 
-`routeConfig.needsPeriodicProbe(rank)` 控制 `monitor()` 是否开启 `15s` 定时器：
-- 若更高优先级链路 `priority[:rank]` 中包含 `openvpn` → **开启 15s 定时器**（OpenVPN 不走 Bonjour）。
-- 若 Bonjour 未激活（如 Android）且 `priority[:rank]` 包含 `thunderbolt` 或 `lan` → **开启 15s 定时器**。
-- 否则（macOS Bonjour 激活且更高优先级仅为 `thunderbolt` / `lan` / `awdl`）→ **不开定时轮询**，完全由 Bonjour 推送、网卡变更（`AF_ROUTE`）与 Host 路由通告事件驱动。
+- **Host 端路由提示（`watchRouteHints`）**：仅由内核 `AF_ROUTE` 网卡/IP 事件唤醒，刷新雷电网桥与 OpenVPN 地址，无定时轮询。
+- **Client 端升级探测（`monitor`）**：完全由 Bonjour 推送（`discoveryChanged`）、内核网卡变更（`networkChanged`）以及对端路由通告（`openVPNChanged` / `bridgeChanged`）触发，无后台定时补查。
+- **状态存活检查（`status.go`）**：基于进程 `PID` 实时校验，无状态文件保活定时器。
 
 ---
 

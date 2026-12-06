@@ -57,36 +57,6 @@ func TestDiscoveryCacheAndIPv6Zone(t *testing.T) {
 	}
 }
 
-func TestNeedsPeriodicProbe(t *testing.T) {
-	cache := newDiscoveryCache()
-	cache.bonjour = true
-
-	withBonjour := routeConfig{
-		priority:  []string{"thunderbolt", "lan", "awdl", "openvpn", "tailscale"},
-		discovery: cache,
-	}
-	// On lan (rank 1): higher is [thunderbolt], covered by Bonjour -> no periodic timer.
-	if withBonjour.needsPeriodicProbe(1) {
-		t.Fatal("should not need periodic probe when only thunderbolt is higher and Bonjour is active")
-	}
-	// On openvpn (rank 3): higher is [thunderbolt, lan, awdl], all event-driven -> no periodic timer.
-	if withBonjour.needsPeriodicProbe(3) {
-		t.Fatal("should not need periodic probe when only thunderbolt/lan/awdl are higher and Bonjour is active")
-	}
-	// On tailscale (rank 4): higher includes openvpn -> needs periodic timer.
-	if !withBonjour.needsPeriodicProbe(4) {
-		t.Fatal("should need periodic probe when openvpn is higher")
-	}
-
-	withoutBonjour := routeConfig{
-		priority: []string{"thunderbolt", "lan", "tailscale"},
-	}
-	// On tailscale (rank 2) without Bonjour -> needs periodic timer for thunderbolt/lan.
-	if !withoutBonjour.needsPeriodicProbe(2) {
-		t.Fatal("should need periodic probe when Bonjour is inactive")
-	}
-}
-
 func TestSaveAndLoadLastRoute(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "Smooth")
 	fp := "0123456789abcdef"

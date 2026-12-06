@@ -142,14 +142,11 @@ func runningOpenVPNAddresses(parent context.Context) string {
 }
 
 func watchRouteHints(ctx context.Context, hints routeHints, hostDir string, changes *networkChanges) {
-	ticker := time.NewTicker(upgradeInterval)
-	defer ticker.Stop()
 	networkChanged := changes.changed()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
 		case <-networkChanged:
 			networkChanged = changes.changed()
 		}
