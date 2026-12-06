@@ -28,7 +28,11 @@ const (
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSLocalNetworkUsageDescription</key>
-<string>Smooth discovers your paired Host and connects to it over Thunderbolt or the local network.</string>
+<string>Smooth discovers your paired Host and connects to it over Thunderbolt, AWDL, or the local network.</string>
+<key>NSBonjourServices</key>
+<array>
+<string>_smooth._tcp</string>
+</array>
 </dict></plist>
 `
 )
@@ -135,7 +139,7 @@ func (r routeConfig) checkLocalNetwork(parent context.Context) {
 		// Connect a UDP socket to a local address without sending any data.
 		dial := net.Dialer{
 			LocalAddr: &net.UDPAddr{IP: link.ip},
-			Control:   socketControl(link.index, true),
+			Control:   socketControl(link.index, false, true),
 		}
 		conn, err := dial.DialContext(ctx, "udp4", net.JoinHostPort(link.broadcast().String(), "9"))
 		if err != nil {

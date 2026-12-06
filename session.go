@@ -18,8 +18,8 @@ const (
 	frameWindow     = 64
 	heartbeat       = time.Second
 	linkTimeout     = 4 * heartbeat
-	resumeTimeout   = 30 * time.Second
-	hostRetention   = 45 * time.Second
+	resumeTimeout   = 60 * time.Second
+	hostRetention   = 75 * time.Second
 )
 
 const (
@@ -396,17 +396,8 @@ func (s *wireSession) runLink(conn *tls.Conn, client bool, hints routeHints) err
 	defer cancel()
 	defer closeLink(conn)
 	var maxAdvertisement uint32
-	switch conn.ConnectionState().NegotiatedProtocol {
-	case routeHintsProtocol:
+	if client {
 		maxAdvertisement = 2*maxOpenVPNHint + 1
-	case openVPNProtocol:
-		maxAdvertisement = maxOpenVPNHint
-		hints.bridge = nil
-	default:
-		hints = routeHints{}
-	}
-	if !client {
-		maxAdvertisement = 0
 	}
 	results := make(chan error, 2)
 	go func() { results <- s.readLink(conn, client, maxAdvertisement, hints) }()

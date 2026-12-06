@@ -9,9 +9,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21,8 +21,7 @@ import (
 )
 
 const gatewayPort = "42181"
-const clientName = "smooth.localhost"
-const defaultPriority = "thunderbolt,lan,openvpn,tailscale"
+const defaultPriority = "thunderbolt,lan,awdl,openvpn,tailscale"
 
 type stream interface {
 	net.Conn
@@ -32,36 +31,6 @@ type stream interface {
 type path struct {
 	kind, address string
 	link          localLink
-}
-
-type service struct {
-	id       byte
-	name     string
-	hostPort string
-}
-
-var services = []service{
-	{1, "ssh", "22"},
-	{2, "rustdesk", "21118"},
-}
-
-func relay(left, right stream) {
-	done := make(chan struct{}, 2)
-	copyStream := func(dst, src stream) {
-		_, err := io.Copy(dst, src)
-		if err == nil {
-			err = dst.CloseWrite()
-		}
-		if err != nil {
-			left.Close()
-			right.Close()
-		}
-		done <- struct{}{}
-	}
-	go copyStream(left, right)
-	go copyStream(right, left)
-	<-done
-	<-done
 }
 
 func serveHost(raw net.Conn, config *tls.Config, sessions *hostSessions) {
@@ -75,33 +44,16 @@ func serveHost(raw net.Conn, config *tls.Config, sessions *hostSessions) {
 	}
 	if request[0] == sessionMarker {
 		sessions.handle(peer)
-		return
-	}
-	for _, service := range services {
-		if request[0] != service.id {
-			continue
-		}
-		local, err := dialBackend(service)
-		if err != nil {
-			peer.Write([]byte{0})
-			log.Printf("%s backend: %v", service.name, err)
-			return
-		}
-		defer local.Close()
-		if _, err := peer.Write([]byte{1}); err != nil {
-			return
-		}
-		raw.SetDeadline(time.Time{})
-		status := sessions.trackLegacy(peer, service.name)
-		defer status.close()
-		relay(peer, local)
-		return
 	}
 }
 
-func dialBackend(service service) (*net.TCPConn, error) {
-	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+service.hostPort, time.Second)
+func dialBackend(port uint16) (*net.TCPConn, error) {
+	portStr := strconv.Itoa(int(port))
+	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+portStr, time.Second)
 	if err != nil {
+		if conn6, err6 := net.DialTimeout("tcp6", "[::1]:"+portStr, time.Second); err6 == nil {
+			return conn6.(*net.TCPConn), nil
+		}
 		return nil, err
 	}
 	return conn.(*net.TCPConn), nil
@@ -110,12 +62,27 @@ func dialBackend(service service) (*net.TCPConn, error) {
 func dialPath(ctx context.Context, candidate path, config *tls.Config) (*tls.Conn, error) {
 	dial := net.Dialer{KeepAlive: 5 * time.Second}
 	network := "tcp"
-	if candidate.link.ip != nil {
+	address := candidate.address
+	if host, port, err := net.SplitHostPort(address); err == nil {
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+			network = "tcp6"
+			if addr.IsLinkLocalUnicast() && addr.Zone() == "" && candidate.link.name != "" {
+				address = net.JoinHostPort(addr.WithZone(candidate.link.name).String(), port)
+			}
+			if candidate.link.index != 0 {
+				dial.Control = socketControl(candidate.link.index, true, false)
+			}
+		} else if candidate.link.ip != nil {
+			network = "tcp4"
+			dial.LocalAddr = &net.TCPAddr{IP: candidate.link.ip}
+			dial.Control = socketControl(candidate.link.index, false, false)
+		}
+	} else if candidate.link.ip != nil {
 		network = "tcp4"
 		dial.LocalAddr = &net.TCPAddr{IP: candidate.link.ip}
-		dial.Control = socketControl(candidate.link.index, false)
+		dial.Control = socketControl(candidate.link.index, false, false)
 	}
-	conn, err := dial.DialContext(ctx, network, candidate.address)
+	conn, err := dial.DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
@@ -220,9 +187,15 @@ func manualLANPaths(address, port string) []path {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("use init, host, client, proxy-ssh, status or install; each accepts -h")
+		return errors.New("use pair, run, status or install; each accepts -h")
 	}
 	mode := args[0]
+	if mode == "--pf-helper" {
+		return runPFHelper(ctx, args[1:])
+	}
+	if mode == "pair" {
+		return runPair(ctx, args[1:])
+	}
 	if mode == "install" || mode == "autostart" {
 		return runInstall(ctx, args[1:])
 	}
@@ -230,7 +203,7 @@ func run(ctx context.Context, args []string) error {
 		flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 		flags.Usage = func() {
 			fmt.Fprintln(flags.Output(), "Usage: status")
-			fmt.Fprintln(flags.Output(), "Show local host and client sessions, their links and reconnecting state.")
+			fmt.Fprintln(flags.Output(), "Show active local alias, host/client sessions, their links and reconnecting state.")
 		}
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -244,40 +217,31 @@ func run(ctx context.Context, args []string) error {
 		}
 		return printSessionStatus(os.Stdout, dir)
 	}
+	if mode != "run" {
+		return fmt.Errorf("unknown mode %q (use pair, run, status or install)", mode)
+	}
+
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
-	var defaultDir string
-	switch mode {
-	case "init":
-		defaultDir = "."
-	case "host":
-		defaultDir = hostDirName
-	case "client", "proxy-ssh":
-		defaultDir = clientDirName
+	defaultDir := defaultSmoothDir()
+	dir := flags.String("dir", defaultDir, "credential directory")
+	port := flags.String("port", gatewayPort, "peer gateway TCP port")
+	var vpn, tailscale, lan, alias, order *string
+	var traceDiscovery, requestLocalNetwork, hostOnly, clientOnly bool
+	flags.BoolVar(&hostOnly, "host-only", false, "only accept inbound connections (for boot-time daemon)")
+	flags.BoolVar(&clientOnly, "client-only", false, "only open outbound local proxy without listening on gateway port")
+	if runtime.GOOS == "darwin" {
+		flags.BoolVar(&requestLocalNetwork, "request-local-network", false, "check local network access at startup")
+		alias = flags.String("alias", "", "override the peer .local hostname to take over locally")
+	} else {
+		empty := ""
+		alias = &empty
 	}
-	dirHelp := "credential directory"
-	if mode == "init" {
-		dirHelp = "parent directory for .host and .client"
-	}
-	dir := flags.String("dir", defaultDir, dirHelp)
-	var port, vpn, tailscale, lan, sshPort, rustdeskPort, order *string
-	var traceDiscovery, requestLocalNetwork bool
-	if mode == "host" || mode == "client" || mode == "proxy-ssh" {
-		port = flags.String("port", gatewayPort, "host gateway TCP port")
-	}
-	if mode == "client" {
-		if runtime.GOOS == "darwin" {
-			flags.BoolVar(&requestLocalNetwork, "request-local-network", false, "check local network access at startup")
-		}
-		sshPort = flags.String("ssh-port", "2222", "local SSH listener port (0 disables it)")
-		rustdeskPort = flags.String("rustdesk-port", "2223", "local RustDesk listener port")
-	}
-	if mode == "client" || mode == "proxy-ssh" {
-		flags.BoolVar(&traceDiscovery, "trace-discovery", os.Getenv("SMOOTH_TRACE_DISCOVERY") == "1", "log discovery replies and connection attempts")
-		order = flags.String("priority", defaultPriority, "comma-separated paths to try in order")
-		lan = flags.String("lan", "", "optional host LAN IPv4 for networks blocking discovery")
-		vpn = flags.String("openvpn", "", "host OpenVPN IP or DNS name")
-		tailscale = flags.String("tailscale", "", "override the paired host Tailscale address")
-	}
+	flags.BoolVar(&traceDiscovery, "trace-discovery", os.Getenv("SMOOTH_TRACE_DISCOVERY") == "1", "log discovery replies and connection attempts")
+	order = flags.String("priority", defaultPriority, "comma-separated paths to try in order")
+	lan = flags.String("lan", "", "optional peer LAN IPv4 for networks blocking discovery")
+	vpn = flags.String("openvpn", "", "peer OpenVPN IP or DNS name")
+	tailscale = flags.String("tailscale", "", "override the paired peer Tailscale address")
+
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -287,26 +251,15 @@ func run(ctx context.Context, args []string) error {
 	if *dir == "" {
 		return errors.New("-dir is required")
 	}
-	if mode == "init" {
-		if err := initCredentials(*dir); err != nil {
-			return err
-		}
-		hostDir := filepath.Join(*dir, hostDirName)
-		refreshTailscaleAddresses(hostDir)
-		savePairedOpenVPN(hostDir, runningOpenVPNAddresses(ctx))
-		return nil
-	}
-	if mode != "host" && mode != "client" && mode != "proxy-ssh" {
-		return fmt.Errorf("unknown mode %q", mode)
+	if hostOnly && clientOnly {
+		return errors.New("-host-only and -client-only cannot both be set")
 	}
 	dirSpecified := false
 	flags.Visit(func(f *flag.Flag) { dirSpecified = dirSpecified || f.Name == "dir" })
 	if !dirSpecified {
 		if _, err := os.Stat(*dir); errors.Is(err, os.ErrNotExist) {
-			if installed := installedCredentials(mode); installed != "" {
-				if info, err := os.Stat(installed); err == nil && info.IsDir() {
-					*dir = installed
-				}
+			if info, err := os.Stat(peerDirName); err == nil && info.IsDir() {
+				*dir = peerDirName
 			}
 		}
 	}
@@ -314,15 +267,38 @@ func run(ctx context.Context, args []string) error {
 	if err != nil || number < 1 || number > 65535 {
 		return errors.New("-port must be between 1 and 65535")
 	}
-	config, err := tlsConfig(*dir, mode == "host")
-	if err != nil {
-		return err
-	}
 	statusDir, err := sessionStatusDir()
 	if err != nil {
 		log.Printf("session status: %v", err)
 	}
-	if mode == "host" {
+
+	enableHost := !clientOnly
+	enableClient := !hostOnly
+
+	var hostTLS, clientTLS *tls.Config
+	var hostFP, clientFP string
+	if enableHost {
+		hostTLS, err = tlsConfig(*dir, true)
+		if err != nil {
+			return err
+		}
+		hostFP, err = hostFingerprint(*dir, true)
+		if err != nil {
+			log.Printf("host fingerprint: %v", err)
+		}
+	}
+	if enableClient {
+		clientTLS, err = tlsConfig(*dir, false)
+		if err != nil {
+			return err
+		}
+		clientFP, err = hostFingerprint(*dir, false)
+		if err != nil {
+			log.Printf("peer fingerprint: %v", err)
+		}
+	}
+
+	runInbound := func(ctx context.Context) error {
 		discovery, err := net.ListenPacket("udp4", ":"+discoveryPort)
 		if err != nil {
 			return err
@@ -335,9 +311,11 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer listener.Close()
+		stopBonjour := startBonjourAdvertiser(ctx, hostFP, number)
+		defer stopBonjour()
 		refreshTailscaleAddresses(*dir)
 		go func() {
-			if err := respondDiscovery(discovery); ctx.Err() == nil {
+			if err := respondDiscovery(discovery, hostFP); ctx.Err() == nil {
 				log.Print(err)
 				listener.Close()
 			}
@@ -351,9 +329,13 @@ func run(ctx context.Context, args []string) error {
 		watchCtx, stopWatch := context.WithCancel(ctx)
 		defer stopWatch()
 		go watchRouteHints(watchCtx, hints, *dir, startNetworkChanges(watchCtx))
-		sessions := &hostSessions{byID: make(map[sessionID]*hostSession), statusDir: statusDir, hints: hints}
+		sessions := &hostSessions{byID: make(map[sessionID]*hostSession), statusDir: statusDir, hints: hints, gatewayPort: uint16(number)}
 		defer sessions.close()
-		return accept(ctx, listener, 2*maxSessions, func(conn net.Conn) { serveHost(conn, config, sessions) })
+		return accept(ctx, listener, 2*maxSessions, func(conn net.Conn) { serveHost(conn, hostTLS, sessions) })
+	}
+
+	if enableHost && !enableClient {
+		return runInbound(ctx)
 	}
 
 	priority := strings.Split(*order, ",")
@@ -361,7 +343,7 @@ func run(ctx context.Context, args []string) error {
 	for i, kind := range priority {
 		kind = strings.TrimSpace(kind)
 		switch kind {
-		case "thunderbolt", "lan", "openvpn", "tailscale":
+		case "thunderbolt", "lan", "awdl", "openvpn", "tailscale":
 		default:
 			return fmt.Errorf("unknown path %q in -priority", kind)
 		}
@@ -371,6 +353,7 @@ func run(ctx context.Context, args []string) error {
 		seen[kind] = true
 		priority[i] = kind
 	}
+	migrateLegacyPeerFiles(*dir, clientFP)
 	var remote []path
 	if *lan != "" {
 		if net.ParseIP(*lan).To4() == nil {
@@ -392,66 +375,160 @@ func run(ctx context.Context, args []string) error {
 
 	hints := routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}}
 	hints.openVPN.store(pairedOpenVPN(*dir))
+	cache := newDiscoveryCache()
+	cache.start(ctx, clientFP, traceDiscovery)
+	defer cache.stop()
+	routeDir := *dir
 	routes := routeConfig{
-		tls: config, port: *port, lan: *lan, remote: remote, priority: priority,
-		statusDir: statusDir, hints: hints, network: startNetworkChanges(ctx), traceDiscovery: traceDiscovery,
-	}
-	if mode == "proxy-ssh" {
-		app := application{os.Stdin, os.Stdout, os.Stdout.Close, os.Stdin.Close}
-		return routes.serve(ctx, app, services[0])
+		tls: clientTLS, port: *port, lan: *lan, remote: remote, priority: priority,
+		statusDir: statusDir, lastRouteDir: routeDir, fingerprint: clientFP, discovery: cache,
+		hints: hints, network: startNetworkChanges(ctx), traceDiscovery: traceDiscovery,
 	}
 
-	localPorts := []string{*sshPort, *rustdeskPort}
-	type localListener struct {
-		net.Listener
-		service service
-	}
-	var listeners []localListener
-	for i, localPort := range localPorts {
-		number, err := strconv.Atoi(localPort)
-		if i == 0 && err == nil && number == 0 {
-			continue
-		}
-		if err != nil || number < 1 || number > 65535 {
-			return errors.New("local ports must be between 1 and 65535")
-		}
-		for _, loopback := range []struct{ network, address string }{
-			{"tcp4", "127.0.0.1"}, {"tcp6", "::1"},
-		} {
-			listener, err := net.Listen(loopback.network, net.JoinHostPort(loopback.address, localPort))
-			if loopback.network == "tcp6" && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL)) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			defer listener.Close()
-			listeners = append(listeners, localListener{listener, services[i]})
-		}
-		log.Printf("%s listening on %s", services[i].name, net.JoinHostPort(clientName, localPort))
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	failures := make(chan error, len(listeners))
-	for _, listener := range listeners {
-		service := listener.service
-		go func(listener net.Listener) {
-			failures <- accept(ctx, listener, 64, func(conn net.Conn) {
-				if err := routes.serve(ctx, socketApplication(conn.(*net.TCPConn)), service); err != nil && ctx.Err() == nil {
-					log.Printf("%s: %v", service.name, err)
-				}
-			})
-		}(listener)
+
+	if !pfHelperAvailable() {
+		return errors.New("pf-helper is not running; run 'smooth install' first to enable transparent .local takeover")
 	}
+	transparentListener, err := net.Listen("tcp4", net.JoinHostPort(transparentLoopbackIP, transparentListenPort))
+	if err != nil {
+		return fmt.Errorf("listen %s:%s: %w", transparentLoopbackIP, transparentListenPort, err)
+	}
+	defer transparentListener.Close()
+	log.Printf("transparent proxy listening on %s:%s (all TCP ports)", transparentLoopbackIP, transparentListenPort)
+
+	extraAlias := normalizeLocalAlias(*alias)
+	if extraAlias == "" {
+		extraAlias = pairedPeerAlias(routeDir, clientFP)
+	}
+	initialHost := pairedPeerHost(routeDir, clientFP)
+	go watchPeerAlias(ctx, routeDir, clientFP, statusDir, cache, initialHost, extraAlias)
+
+	totalWorkers := 1
+	if enableHost {
+		totalWorkers++
+	}
+	failures := make(chan error, totalWorkers)
+	if enableHost {
+		go func() {
+			failures <- runInbound(ctx)
+		}()
+	}
+	go func() {
+		failures <- accept(ctx, transparentListener, 128, func(conn net.Conn) {
+			tcpConn, ok := conn.(*net.TCPConn)
+			if !ok {
+				conn.Close()
+				return
+			}
+			origPort, err := lookupOriginalPort(tcpConn)
+			if err != nil {
+				log.Printf("transparent lookup failed for %s: %v", conn.RemoteAddr(), err)
+				conn.Close()
+				return
+			}
+			if err := routes.serve(ctx, socketApplication(tcpConn), origPort); err != nil && ctx.Err() == nil {
+				log.Printf(":%d: %v", origPort, err)
+			}
+		})
+	}()
 	if requestLocalNetwork {
 		go routes.checkLocalNetwork(ctx)
 	}
 	err = <-failures
 	cancel()
-	for i := 1; i < len(listeners); i++ {
+	for i := 1; i < totalWorkers; i++ {
 		<-failures
 	}
 	return err
+}
+
+func watchPeerAlias(ctx context.Context, credDir, fingerprint, statusDir string, cache *discoveryCache, initialHost, extraAlias string) {
+	extraAlias = normalizeLocalAlias(extraAlias)
+	var currentHost string
+	var stopHost, stopExtra func()
+	var st *aliasStatus
+
+	refreshStatus := func() {
+		if st != nil {
+			st.close()
+			st = nil
+		}
+		var names []string
+		if currentHost != "" {
+			names = append(names, currentHost)
+		}
+		if extraAlias != "" && !strings.EqualFold(extraAlias, currentHost) {
+			names = append(names, extraAlias)
+		}
+		if len(names) > 0 {
+			st = startAliasStatus(statusDir, names, transparentLoopbackIP, "transparent all TCP ports")
+		}
+	}
+
+	switchHost := func(host string) {
+		host = normalizeLocalAlias(host)
+		if host == "" || strings.EqualFold(host, currentHost) {
+			return
+		}
+		if stopHost != nil {
+			stopHost()
+			stopHost = nil
+		}
+		if strings.EqualFold(host, extraAlias) {
+			currentHost = host
+			refreshStatus()
+			return
+		}
+		fn, ok := startLocalAlias(ctx, host, transparentLoopbackIP)
+		if !ok {
+			currentHost = ""
+			refreshStatus()
+			return
+		}
+		stopHost = fn
+		currentHost = host
+		refreshStatus()
+	}
+
+	defer func() {
+		if st != nil {
+			st.close()
+		}
+		if stopHost != nil {
+			stopHost()
+		}
+		if stopExtra != nil {
+			stopExtra()
+		}
+	}()
+
+	if extraAlias != "" {
+		if fn, ok := startLocalAlias(ctx, extraAlias, transparentLoopbackIP); ok {
+			stopExtra = fn
+			refreshStatus()
+		}
+	}
+	if initialHost != "" {
+		switchHost(initialHost)
+	}
+	if cache == nil {
+		<-ctx.Done()
+		return
+	}
+	for {
+		if host := cache.resolvedPeerHost(); host != "" && !strings.EqualFold(host, currentHost) {
+			savePeerHost(credDir, fingerprint, host)
+			switchHost(host)
+		}
+		changed := cache.changed()
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+	}
 }
 
 func main() {

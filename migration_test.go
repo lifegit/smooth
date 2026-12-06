@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"path/filepath"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,9 +115,7 @@ func TestSessionSurvivesUpgradeAndBlackhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend := tcpListener(t, "127.0.0.1:0")
-	original := services[1]
-	services[1].hostPort = strconv.Itoa(backend.Addr().(*net.TCPAddr).Port)
-	t.Cleanup(func() { services[1] = original })
+	backendPort := uint16(backend.Addr().(*net.TCPAddr).Port)
 
 	sessions := &hostSessions{
 		byID: make(map[sessionID]*hostSession), statusDir: t.TempDir(), hints: routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}},
@@ -145,7 +142,7 @@ func TestSessionSurvivesUpgradeAndBlackhole(t *testing.T) {
 		statusDir: sessions.statusDir,
 	}
 	done := make(chan error, 1)
-	go func() { done <- routes.serve(context.Background(), socketApplication(app), original) }()
+	go func() { done <- routes.serve(context.Background(), socketApplication(app), backendPort) }()
 	serviceConn := acceptTestTCP(t, backend)
 	waitForGateway(t, sessions, lower.Addr().String())
 	waitForStatus(t, routes.statusDir, clientRole, "connected", "tailscale")

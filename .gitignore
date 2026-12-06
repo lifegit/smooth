@@ -1,15 +1,29 @@
-# Pairing credentials
-/.host/
-/.client/
-key.pem
+# Smooth credentials, keys, and runtime state
+.smooth/
+.host/
+.client/
+*.pem
+peers.json
+peer-host.txt
+last-route-*.json
+openvpn-addresses
+tailscale.json
+*.log
 
 # Build outputs
 /smooth
-/smooth-apple
-/smooth-intel
-/smooth-android-arm64
-/smooth-linux
+/smooth-*
 /smooth.exe
+*.app/
+*.test
+*.out
+coverage.*
 
-# macOS
+# OS & Editor files
 .DS_Store
+._*
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

@@ -79,20 +79,15 @@ func refreshTailscaleAddresses(hostDir string) {
 	if len(addresses) == 0 {
 		return
 	}
-	data, err := json.Marshal(addresses)
-	if err != nil {
-		log.Printf("encode Tailscale addresses: %v", err)
+	fp := resolvePrimaryPeerFP(clientDir)
+	if fp == "" {
 		return
 	}
-	target := filepath.Join(clientDir, tailscaleFile)
-	if previous, err := os.ReadFile(target); err == nil && bytes.Equal(previous, data) {
-		return
-	}
-	if err := writePrivateFile(clientDir, target, data); err != nil {
+	if err := updatePeerRecord(clientDir, fp, func(rec *peerRecord) {
+		rec.Tailscale = addresses
+	}); err != nil {
 		log.Printf("save Tailscale addresses: %v", err)
-		return
 	}
-	log.Printf("saved Tailscale addresses to %s", target)
 }
 
 func writePrivateFile(dir, target string, data []byte) error {
@@ -109,17 +104,14 @@ func writePrivateFile(dir, target string, data []byte) error {
 }
 
 func pairedTailscaleAddresses(dir string) []string {
-	data, err := os.ReadFile(filepath.Join(dir, tailscaleFile))
-	if errors.Is(err, os.ErrNotExist) {
+	fp := resolvePrimaryPeerFP(dir)
+	if fp == "" {
 		return nil
 	}
-	var addresses []string
-	if err == nil {
-		err = json.Unmarshal(data, &addresses)
-	}
-	if err != nil {
-		log.Printf("read paired Tailscale addresses: %v", err)
+	migrateLegacyPeerFiles(dir, fp)
+	rec, ok := getPeerRecord(dir, fp)
+	if !ok {
 		return nil
 	}
-	return addresses
+	return rec.Tailscale
 }

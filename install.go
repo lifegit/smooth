@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -19,25 +18,11 @@ import (
 )
 
 const (
-	installedCommand         = "/usr/local/bin/smooth"
-	installedHostCredentials = "/Library/Application Support/Smooth/.host"
+	installedCommand = "/usr/local/bin/smooth"
 )
 
-func installedClientCredentials(home string) string {
-	return filepath.Join(home, "Library", "Application Support", "Smooth", clientDirName)
-}
-
-func installedCredentials(role string) string {
-	if runtime.GOOS != "darwin" {
-		return ""
-	}
-	if role == hostRole {
-		return installedHostCredentials
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return installedClientCredentials(home)
-	}
-	return ""
+func installedPeerCredentials(home string) string {
+	return filepath.Join(home, "Library", "Application Support", "Smooth")
 }
 
 type autostartConfig struct {
@@ -48,28 +33,13 @@ type autostartConfig struct {
 	uid, gid                 int
 }
 
-func chooseAutostart(reader *bufio.Reader, title, first, second string) (string, error) {
-	fmt.Fprintf(os.Stderr, "%s\n  1) %s\n  2) %s\n> ", title, first, second)
-	answer, err := reader.ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && answer != "") {
-		return "", err
-	}
-	switch strings.TrimSpace(answer) {
-	case "1", first:
-		return first, nil
-	case "2", second:
-		return second, nil
-	default:
-		return "", errors.New("choose 1 or 2")
-	}
-}
-
 func runInstall(ctx context.Context, args []string) error {
 	usage := func() {
-		fmt.Fprintln(os.Stderr, "Usage: install [host|client] [-dir credentials]\n       install disable <host|client>")
-		fmt.Fprintln(os.Stderr, "Without arguments, choose the action and role in the terminal.")
-		fmt.Fprintln(os.Stderr, "Client option: -signing-identity NAME (defaults to ad hoc signing).")
-		fmt.Fprintln(os.Stderr, "On macOS, host starts at boot and client starts at login. Installing the global smooth command requires administrator access.")
+		fmt.Fprintln(os.Stderr, "Usage: smooth install [-dir PATH] [-signing-identity NAME]")
+		fmt.Fprintln(os.Stderr, "       smooth install disable")
+		fmt.Fprintln(os.Stderr, "On macOS, installs the global /usr/local/bin/smooth command and enables both:")
+		fmt.Fprintln(os.Stderr, "  1) boot-time inbound daemon (so SSH works before desktop login)")
+		fmt.Fprintln(os.Stderr, "  2) login-time outbound agent via ~/Applications/Smooth.app")
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		usage()
@@ -78,74 +48,92 @@ func runInstall(ctx context.Context, args []string) error {
 	if runtime.GOOS != "darwin" {
 		return errors.New("install is available on macOS")
 	}
-	if len(args) == 1 && args[0] == "--copy-command" {
+
+	// Internal privileged sub-invocations for the boot-time LaunchDaemon.
+	if len(args) >= 1 && args[0] == "--install-daemon" {
 		if os.Geteuid() != 0 {
-			return errors.New("installing the smooth command requires administrator access")
+			return errors.New("installing the boot-time daemon requires administrator access")
 		}
-		return installGlobalCommand(ctx)
-	}
-	if len(args) == 0 {
-		reader := bufio.NewReader(os.Stdin)
-		action, err := chooseAutostart(reader, "Autostart action:", "enable", "disable")
+		flags := flag.NewFlagSet("install --install-daemon", flag.ContinueOnError)
+		var source string
+		flags.StringVar(&source, "dir", "", "credential directory")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		cfg, err := newAutostartConfig(ctx, hostRole)
 		if err != nil {
 			return err
 		}
-		role, err := chooseAutostart(reader, "Smooth role:", hostRole, clientRole)
+		if source == "" {
+			source = cfg.credentials
+		}
+		if err := cfg.enable(ctx, source, "-"); err != nil {
+			return err
+		}
+		return installPFHelper(ctx, cfg.gid)
+	}
+	if len(args) == 1 && args[0] == "--disable-daemon" {
+		if os.Geteuid() != 0 {
+			return errors.New("disabling the boot-time daemon requires administrator access")
+		}
+		cfg, err := newAutostartConfig(ctx, hostRole)
 		if err != nil {
 			return err
 		}
-		args = []string{action, role}
+		_ = disablePFHelper(ctx)
+		return cfg.disable(ctx)
 	}
-	if args[0] == hostRole || args[0] == clientRole {
-		args = append([]string{"enable"}, args...)
+
+	if len(args) >= 1 && args[0] == "disable" {
+		if len(args) != 1 {
+			return errors.New("usage: smooth install disable")
+		}
+		if os.Geteuid() == 0 {
+			return errors.New("run smooth install disable without sudo")
+		}
+		clientCfg, err := newAutostartConfig(ctx, clientRole)
+		if err != nil {
+			return err
+		}
+		if err := clientCfg.disable(ctx); err != nil {
+			return err
+		}
+		return sudoInstall(ctx, "--disable-daemon")
 	}
-	if len(args) < 2 || (args[0] != "enable" && args[0] != "disable") ||
-		(args[1] != hostRole && args[1] != clientRole) {
-		return errors.New("use install host|client or install disable host|client; see install -h")
+
+	if os.Geteuid() == 0 {
+		return errors.New("run smooth install without sudo (it will prompt for sudo automatically)")
 	}
-	action, role := args[0], args[1]
-	defaultDir := clientDirName
-	if role == hostRole {
-		defaultDir = hostDirName
-	}
-	source := defaultDir
+	source := defaultSmoothDir()
 	signingIdentity := "-"
-	flags := flag.NewFlagSet("install "+action+" "+role, flag.ContinueOnError)
+	flags := flag.NewFlagSet("install", flag.ContinueOnError)
 	flags.Usage = usage
-	if action == "enable" {
-		flags.StringVar(&source, "dir", defaultDir, "credential directory to install")
-		if role == clientRole {
-			flags.StringVar(&signingIdentity, "signing-identity", "-", "macOS codesigning identity")
-		}
-	}
-	if err := flags.Parse(args[2:]); err != nil {
+	flags.StringVar(&source, "dir", source, "credential directory")
+	flags.StringVar(&signingIdentity, "signing-identity", "-", "macOS codesigning identity")
+	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
-		return errors.New("unexpected install arguments")
+		return errors.New("unexpected install arguments; see smooth install -h")
 	}
-
-	if role == hostRole && os.Geteuid() != 0 {
-		return sudoInstall(ctx, args...)
+	if strings.TrimSpace(signingIdentity) == "" {
+		return errors.New("signing identity must not be empty")
 	}
-	config, err := newAutostartConfig(ctx, role)
+	sourceAbs, err := filepath.Abs(source)
 	if err != nil {
 		return err
 	}
-	if action == "disable" {
-		return config.disable(ctx)
+
+	// 1. Privileged step: install /usr/local/bin/smooth + boot-time inbound LaunchDaemon.
+	if err := sudoInstall(ctx, "--install-daemon", "-dir", sourceAbs); err != nil {
+		return err
 	}
-	dirSpecified := false
-	flags.Visit(func(f *flag.Flag) { dirSpecified = dirSpecified || f.Name == "dir" })
-	if !dirSpecified {
-		if _, err := os.Stat(source); errors.Is(err, os.ErrNotExist) {
-			source = config.credentials
-		}
+	// 2. User step: bundle ~/Applications/Smooth.app + login-time outbound LaunchAgent.
+	clientCfg, err := newAutostartConfig(ctx, clientRole)
+	if err != nil {
+		return err
 	}
-	if role == clientRole && strings.TrimSpace(signingIdentity) == "" {
-		return errors.New("signing identity must not be empty")
-	}
-	return config.enable(ctx, source, signingIdentity)
+	return clientCfg.enable(ctx, clientCfg.credentials, signingIdentity)
 }
 
 func sudoInstall(ctx context.Context, args ...string) error {
@@ -171,7 +159,7 @@ func newAutostartConfig(ctx context.Context, role string) (autostartConfig, erro
 		app := filepath.Join(home, "Applications", clientAppName)
 		return autostartConfig{
 			role: role, home: home, binary: clientAppExecutable(app), app: app,
-			credentials: installedClientCredentials(home), log: filepath.Join(home, "Library", "Logs", "Smooth", "client.log"),
+			credentials: installedPeerCredentials(home), log: filepath.Join(home, "Library", "Logs", "Smooth", "client.log"),
 			label: label, domain: "gui/" + strconv.Itoa(os.Getuid()),
 			plist: filepath.Join(home, "Library", "LaunchAgents", label+".plist"),
 			uid:   -1, gid: -1,
@@ -193,7 +181,7 @@ func newAutostartConfig(ctx context.Context, role string) (autostartConfig, erro
 	}
 	return autostartConfig{
 		role: role, account: account, home: home, binary: installedCommand,
-		credentials: installedHostCredentials, log: "/Library/Logs/Smooth/host.log",
+		credentials: installedPeerCredentials(home), log: "/Library/Logs/Smooth/host.log",
 		label: "local.smooth.host", domain: "system",
 		plist: "/Library/LaunchDaemons/local.smooth.host.plist", uid: uid, gid: gid,
 	}, nil
@@ -233,7 +221,11 @@ func (c autostartConfig) plistContents() []byte {
 		value("UserName", c.account)
 	}
 	b.WriteString("<key>ProgramArguments</key><array>\n")
-	for _, arg := range []string{c.binary, c.role, "-dir", c.credentials} {
+	roleFlag := "-host-only"
+	if c.role == clientRole {
+		roleFlag = "-client-only"
+	}
+	for _, arg := range []string{c.binary, "run", roleFlag, "-dir", c.credentials} {
 		tag(arg)
 	}
 	if c.role == clientRole {
@@ -282,7 +274,7 @@ func copyInstalledFile(src, target string, mode os.FileMode, uid, gid int) error
 	return installFile(target, mode, uid, gid, srcFile)
 }
 
-func installGlobalCommand(ctx context.Context) error {
+func installGlobalCommand() error {
 	binary, err := os.Executable()
 	if err != nil {
 		return err
@@ -296,12 +288,6 @@ func installGlobalCommand(ctx context.Context) error {
 			return nil
 		}
 	}
-	if os.Geteuid() != 0 {
-		if err := sudoInstall(ctx, "--copy-command"); err != nil {
-			return fmt.Errorf("install %s: %w", installedCommand, err)
-		}
-		return nil
-	}
 	if err := os.MkdirAll(filepath.Dir(installedCommand), 0755); err != nil {
 		return err
 	}
@@ -312,10 +298,11 @@ func (c autostartConfig) enable(ctx context.Context, source, signingIdentity str
 	if _, err := tlsConfig(source, c.role == hostRole); err != nil {
 		return fmt.Errorf("read credentials from %s: %w", source, err)
 	}
-	if err := installGlobalCommand(ctx); err != nil {
-		return err
-	}
-	if c.role == clientRole {
+	if c.role == hostRole {
+		if err := installGlobalCommand(); err != nil {
+			return err
+		}
+	} else {
 		if err := installClientApp(ctx, c.app, signingIdentity); err != nil {
 			return err
 		}
@@ -338,13 +325,15 @@ func (c autostartConfig) enable(ctx context.Context, source, signingIdentity str
 			}
 		}
 	}
-	for _, name := range []string{"cert.pem", "key.pem", "peer.pem"} {
-		if err := copyInstalledFile(filepath.Join(source, name), filepath.Join(c.credentials, name), 0600, c.uid, c.gid); err != nil {
-			return err
+	srcAbs, _ := filepath.Abs(source)
+	dstAbs, _ := filepath.Abs(c.credentials)
+	if srcAbs != dstAbs {
+		for _, name := range []string{"cert.pem", "key.pem", "peer.pem"} {
+			if err := copyInstalledFile(filepath.Join(source, name), filepath.Join(c.credentials, name), 0600, c.uid, c.gid); err != nil {
+				return err
+			}
 		}
-	}
-	if c.role == clientRole {
-		for _, name := range []string{tailscaleFile, openVPNFile} {
+		for _, name := range []string{peersFile, tailscaleFile, openVPNFile, peerHostFile} {
 			target := filepath.Join(c.credentials, name)
 			err := copyInstalledFile(filepath.Join(source, name), target, 0600, c.uid, c.gid)
 			if errors.Is(err, os.ErrNotExist) {
@@ -417,7 +406,7 @@ func (c autostartConfig) portsInUse(ctx context.Context) bool {
 	if c.role == hostRole {
 		return check(gatewayPort, true) || check(discoveryPort, false)
 	}
-	return check("2222", true) || check("2223", true)
+	return check(transparentListenPort, true)
 }
 
 func (c autostartConfig) disable(ctx context.Context) error {

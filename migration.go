@@ -10,15 +10,16 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
 
 const (
-	sessionMarker      = 0x80
-	linkStatusProtocol = "smooth-link-status/1"
-	maxSessions        = 128
-	upgradeInterval    = 15 * time.Second
+	sessionMarker   = 0x80
+	smoothProtocol  = "smooth/2"
+	maxSessions     = 128
+	upgradeInterval = 15 * time.Second
 )
 
 const (
@@ -28,53 +29,51 @@ const (
 )
 
 // Index zero is reserved for peers that do not report a link kind.
-var linkNames = [...]string{"", "thunderbolt", "lan", "openvpn", "tailscale"}
+var linkNames = [...]string{"", "thunderbolt", "lan", "openvpn", "tailscale", "awdl"}
 
 type sessionID [16]byte
 
 type attachRequest struct {
 	id         sessionID
-	service    byte
+	targetPort uint16
 	generation uint64
 	resume     bool
 }
 
-func (r attachRequest) encode() [27]byte {
-	var packet [27]byte
-	packet[0], packet[2] = sessionMarker, r.service
+func (r attachRequest) encode(linkCode byte) [29]byte {
+	var packet [29]byte
+	packet[0] = sessionMarker
 	if r.resume {
 		packet[1] = 1
 	}
-	copy(packet[3:19], r.id[:])
-	binary.BigEndian.PutUint64(packet[19:], r.generation)
+	binary.BigEndian.PutUint16(packet[2:4], r.targetPort)
+	copy(packet[4:20], r.id[:])
+	binary.BigEndian.PutUint64(packet[20:28], r.generation)
+	packet[28] = linkCode
 	return packet
 }
 
-func readAttach(r io.Reader, withLinkStatus bool) (attachRequest, string, error) {
-	var packet [26]byte
+func readAttach(r io.Reader) (attachRequest, string, error) {
+	var packet [28]byte
 	if _, err := io.ReadFull(r, packet[:]); err != nil {
 		return attachRequest{}, "", err
 	}
-	generation := binary.BigEndian.Uint64(packet[18:])
-	if packet[0] > 1 || generation == 0 {
+	targetPort := binary.BigEndian.Uint16(packet[1:3])
+	generation := binary.BigEndian.Uint64(packet[19:27])
+	linkCode := packet[27]
+	if packet[0] > 1 || targetPort == 0 || generation == 0 || linkCode == 0 || int(linkCode) >= len(linkNames) {
 		return attachRequest{}, "", errors.New("invalid session request")
 	}
-	kind := "unknown"
-	if withLinkStatus {
-		var code [1]byte
-		if _, err := io.ReadFull(r, code[:]); err != nil {
-			return attachRequest{}, "", err
-		}
-		if code[0] == 0 || int(code[0]) >= len(linkNames) {
-			return attachRequest{}, "", errors.New("invalid link kind")
-		}
-		kind = linkNames[code[0]]
-	}
-	return attachRequest{sessionID(packet[2:18]), packet[1], generation, packet[0] == 1}, kind, nil
+	return attachRequest{
+		id:         sessionID(packet[3:19]),
+		targetPort: targetPort,
+		generation: generation,
+		resume:     packet[0] == 1,
+	}, linkNames[linkCode], nil
 }
 
 type hostSession struct {
-	service byte
+	targetPort uint16
 	*wireSession
 	statusMu sync.Mutex
 	status   *sessionStatus
@@ -101,18 +100,19 @@ func (s *hostSession) detachLink(conn net.Conn) bool {
 }
 
 type hostSessions struct {
-	mu        sync.Mutex
-	byID      map[sessionID]*hostSession
-	statusDir string
-	cleanup   sync.WaitGroup
-	hints     routeHints
+	mu          sync.Mutex
+	byID        map[sessionID]*hostSession
+	statusDir   string
+	cleanup     sync.WaitGroup
+	hints       routeHints
+	gatewayPort uint16
 }
 
 func (h *hostSessions) findOrCreate(req attachRequest) (*hostSession, byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if existing, ok := h.byID[req.id]; ok {
-		if existing.service != req.service {
+		if existing.targetPort != req.targetPort {
 			return nil, sessionRejected
 		}
 		if existing.ctx.Err() != nil {
@@ -126,35 +126,32 @@ func (h *hostSessions) findOrCreate(req attachRequest) (*hostSession, byte) {
 	if len(h.byID) >= maxSessions {
 		return nil, sessionRejected
 	}
-	for _, service := range services {
-		if service.id != req.service {
-			continue
-		}
-		local, err := dialBackend(service)
-		if err != nil {
-			log.Printf("%s backend: %v", service.name, err)
-			return nil, sessionRejected
-		}
-		s := &hostSession{
-			service:     req.service,
-			wireSession: newWireSession(context.Background(), socketApplication(local)),
-			status:      startSessionStatus(h.statusDir, req.id, hostRole, service.name),
-		}
-		h.byID[req.id] = s
-		h.cleanup.Add(1)
-		go func() {
-			defer h.cleanup.Done()
-			<-s.ctx.Done()
-			s.statusMu.Lock()
-			s.status.close()
-			s.statusMu.Unlock()
-			h.mu.Lock()
-			delete(h.byID, req.id)
-			h.mu.Unlock()
-		}()
-		return s, sessionAccepted
+	if req.targetPort == 0 || (h.gatewayPort != 0 && req.targetPort == h.gatewayPort) {
+		return nil, sessionRejected
 	}
-	return nil, sessionRejected
+	local, err := dialBackend(req.targetPort)
+	if err != nil {
+		log.Printf(":%d backend: %v", req.targetPort, err)
+		return nil, sessionRejected
+	}
+	s := &hostSession{
+		targetPort:  req.targetPort,
+		wireSession: newWireSession(context.Background(), socketApplication(local)),
+		status:      startSessionStatus(h.statusDir, req.id, hostRole, strconv.Itoa(int(req.targetPort))),
+	}
+	h.byID[req.id] = s
+	h.cleanup.Add(1)
+	go func() {
+		defer h.cleanup.Done()
+		<-s.ctx.Done()
+		s.statusMu.Lock()
+		s.status.close()
+		s.statusMu.Unlock()
+		h.mu.Lock()
+		delete(h.byID, req.id)
+		h.mu.Unlock()
+	}()
+	return s, sessionAccepted
 }
 
 func (h *hostSessions) close() {
@@ -167,7 +164,7 @@ func (h *hostSessions) close() {
 }
 
 func (h *hostSessions) handle(peer *tls.Conn) {
-	req, kind, err := readAttach(peer, reportsLinkStatus(peer))
+	req, kind, err := readAttach(peer)
 	if err != nil {
 		return
 	}
@@ -200,56 +197,95 @@ func (h *hostSessions) handle(peer *tls.Conn) {
 	})
 }
 
-func (h *hostSessions) trackLegacy(peer net.Conn, service string) *sessionStatus {
-	var id sessionID
-	if _, err := rand.Read(id[:]); err != nil {
-		return nil
-	}
-	status := startSessionStatus(h.statusDir, id, hostRole, service)
-	status.update("connected", path{kind: "unknown", address: peer.RemoteAddr().String()})
-	return status
-}
-
 type routeConfig struct {
 	tls            *tls.Config
 	port, lan      string
 	remote         []path
 	priority       []string
 	statusDir      string
+	lastRouteDir   string
+	fingerprint    string
+	discovery      *discoveryCache
 	hints          routeHints
 	network        *networkChanges
 	traceDiscovery bool
 }
 
+func appendUniquePaths(dst []path, seen map[string]bool, items ...path) []path {
+	for _, item := range items {
+		key := fmt.Sprintf("%s|%d|%s", item.kind, item.link.index, item.address)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		dst = append(dst, item)
+	}
+	return dst
+}
+
+func (r routeConfig) awdlRank() int {
+	for i, kind := range r.priority {
+		if kind == "awdl" {
+			return i
+		}
+	}
+	return -1
+}
+
+func (r routeConfig) needsPeriodicProbe(rank int) bool {
+	if rank <= 0 {
+		return false
+	}
+	bonjour := r.discovery != nil && r.discovery.bonjourActive()
+	for _, kind := range r.priority[:rank] {
+		switch kind {
+		case "openvpn":
+			return true
+		case "thunderbolt", "lan":
+			if !bonjour {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r routeConfig) candidates(kind string) []path {
 	var candidates []path
-	if kind == "thunderbolt" || kind == "lan" {
-		candidates = localPaths(kind, r.port, r.traceDiscovery)
+	seen := make(map[string]bool)
+
+	if kind == "thunderbolt" || kind == "lan" || kind == "awdl" {
+		if r.discovery != nil {
+			candidates = appendUniquePaths(candidates, seen, r.discovery.paths(kind, r.port)...)
+		}
+	}
+	if record, ok := loadLastRoute(r.lastRouteDir, r.fingerprint); ok {
+		if saved, ok := savedRouteToPath(record, kind); ok {
+			candidates = appendUniquePaths(candidates, seen, saved)
+		}
+	}
+	if (kind == "thunderbolt" || kind == "lan") && (r.discovery == nil || !r.discovery.bonjourActive() || len(candidates) == 0) {
+		candidates = appendUniquePaths(candidates, seen, localPaths(kind, r.port, r.fingerprint, r.traceDiscovery)...)
 	}
 	if kind == "thunderbolt" && len(candidates) == 0 {
 		if addresses := r.hints.bridge.load(); addresses != "" {
-			candidates = advertisedBridgePaths(links(), addresses, r.port)
+			candidates = appendUniquePaths(candidates, seen, advertisedBridgePaths(links(), addresses, r.port)...)
 		}
 	}
 	if kind == "lan" && r.lan != "" {
-		candidates = append(candidates, manualLANPaths(r.lan, r.port)...)
+		candidates = appendUniquePaths(candidates, seen, manualLANPaths(r.lan, r.port)...)
 	}
 	for _, candidate := range r.remote {
 		if candidate.kind == kind {
-			candidates = append(candidates, candidate)
+			candidates = appendUniquePaths(candidates, seen, candidate)
 		}
 	}
 	if kind == "openvpn" && len(candidates) == 0 {
 		for _, address := range parseLinkAddresses(r.hints.openVPN.load()) {
-			candidates = append(candidates, path{kind: kind, address: net.JoinHostPort(address, r.port)})
+			candidates = appendUniquePaths(candidates, seen, path{kind: kind, address: net.JoinHostPort(address, r.port)})
 		}
 	}
 	return candidates
-}
-
-func reportsLinkStatus(conn *tls.Conn) bool {
-	protocol := conn.ConnectionState().NegotiatedProtocol
-	return protocol == linkStatusProtocol || protocol == openVPNProtocol || protocol == routeHintsProtocol
 }
 
 func attachRemote(ctx context.Context, conn *tls.Conn, req attachRequest, kind string) error {
@@ -258,20 +294,18 @@ func attachRemote(ctx context.Context, conn *tls.Conn, req attachRequest, kind s
 		deadline = limit
 	}
 	conn.SetDeadline(deadline)
-	packet := req.encode()
-	handshake := packet[:]
-	if reportsLinkStatus(conn) {
-		for code := 1; code < len(linkNames); code++ {
-			if linkNames[code] == kind {
-				handshake = append(handshake, byte(code))
-				break
-			}
-		}
-		if len(handshake) == len(packet) {
-			return errors.New("cannot report an unknown link kind")
+	var linkCode byte
+	for code := 1; code < len(linkNames); code++ {
+		if linkNames[code] == kind {
+			linkCode = byte(code)
+			break
 		}
 	}
-	if err := writeAll(conn, handshake); err != nil {
+	if linkCode == 0 {
+		return errors.New("cannot report an unknown link kind")
+	}
+	packet := req.encode(linkCode)
+	if err := writeAll(conn, packet[:]); err != nil {
 		return err
 	}
 	var response [1]byte
@@ -288,11 +322,57 @@ func attachRemote(ctx context.Context, conn *tls.Conn, req attachRequest, kind s
 	}
 }
 
+func (r routeConfig) waitForAWDL(ctx context.Context) {
+	if r.discovery == nil || !r.discovery.bonjourActive() {
+		return
+	}
+	r.discovery.setAWDLEnabled(true)
+	if len(r.discovery.paths("awdl", r.port)) > 0 {
+		return
+	}
+	timer := time.NewTimer(600 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		changed := r.discovery.changed()
+		if len(r.discovery.paths("awdl", r.port)) > 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			return
+		case <-changed:
+		}
+	}
+}
+
+func (r routeConfig) updateAWDLState(rank int) {
+	if r.discovery == nil || !r.discovery.bonjourActive() {
+		return
+	}
+	awdlRank := r.awdlRank()
+	if awdlRank < 0 {
+		r.discovery.setAWDLEnabled(false)
+		return
+	}
+	if rank < awdlRank {
+		// Already on a higher-priority link (thunderbolt or lan); keep P2P off to avoid Wi-Fi channel hopping.
+		r.discovery.setAWDLEnabled(false)
+	} else {
+		// Running on awdl or a lower-priority link (openvpn/tailscale); keep P2P active to stay on or upgrade to awdl.
+		r.discovery.setAWDLEnabled(true)
+	}
+}
+
 func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit int) (*tls.Conn, path, int, error) {
 	var lastErr error
 	for rank, kind := range r.priority[:limit] {
 		if err := ctx.Err(); err != nil {
 			return nil, path{}, 0, err
+		}
+		if kind == "awdl" {
+			r.waitForAWDL(ctx)
 		}
 		candidates := r.candidates(kind)
 		if len(candidates) == 0 {
@@ -308,6 +388,8 @@ func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit in
 			req.generation++
 			err = attachRemote(ctx, conn, *req, chosen.kind)
 			if err == nil {
+				saveLastRoute(r.lastRouteDir, r.fingerprint, chosen)
+				r.updateAWDLState(rank)
 				return conn, chosen, rank, nil
 			}
 			closeLink(conn)
@@ -326,13 +408,14 @@ func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit in
 	return nil, path{}, 0, errors.New("no reachable path")
 }
 
-func (r routeConfig) serve(ctx context.Context, app application, service service) error {
+func (r routeConfig) serve(ctx context.Context, app application, targetPort uint16) error {
 	defer app.close()
-	req := attachRequest{service: service.id}
+	req := attachRequest{targetPort: targetPort}
 	if _, err := rand.Read(req.id[:]); err != nil {
 		return err
 	}
-	status := startSessionStatus(r.statusDir, req.id, clientRole, service.name)
+	portLabel := strconv.Itoa(int(targetPort))
+	status := startSessionStatus(r.statusDir, req.id, clientRole, portLabel)
 	defer status.close()
 	conn, chosen, rank, err := r.establish(ctx, &req, len(r.priority))
 	if err != nil {
@@ -348,7 +431,7 @@ func (r routeConfig) serve(ctx context.Context, app application, service service
 			return s.ctx.Err()
 		}
 		status.update("connected", chosen)
-		log.Printf("%s via %s %s", service.name, chosen.kind, chosen.address)
+		log.Printf(":%d via %s %s", targetPort, chosen.kind, chosen.address)
 		done := make(chan error, 1)
 		go func(link *tls.Conn) {
 			err := s.runLink(link, true, r.hints)
@@ -367,11 +450,17 @@ func (r routeConfig) serve(ctx context.Context, app application, service service
 	}
 }
 
-// Probe better paths on network changes and periodically when none are reported.
+// Probe better paths on network/discovery changes, and periodically only when
+// a higher-priority link is not event-driven (e.g. openvpn or non-Bonjour LAN).
 func (r routeConfig) monitor(ctx context.Context, req *attachRequest, rank int, done <-chan error, status *sessionStatus) (*tls.Conn, path, int, error) {
-	ticker := time.NewTicker(upgradeInterval)
-	defer ticker.Stop()
+	var tickerC <-chan time.Time
+	if r.needsPeriodicProbe(rank) {
+		ticker := time.NewTicker(upgradeInterval)
+		defer ticker.Stop()
+		tickerC = ticker.C
+	}
 	networkChanged := r.network.changed()
+	discoveryChanged := r.discovery.changed()
 	openVPNChanged := r.hints.openVPN.changed()
 	bridgeChanged := r.hints.bridge.changed()
 	for {
@@ -386,11 +475,13 @@ func (r routeConfig) monitor(ctx context.Context, req *attachRequest, rank int, 
 			return r.reconnect(ctx, req)
 		case <-networkChanged:
 			networkChanged = r.network.changed()
+		case <-discoveryChanged:
+			discoveryChanged = r.discovery.changed()
 		case <-openVPNChanged:
 			openVPNChanged = r.hints.openVPN.changed()
 		case <-bridgeChanged:
 			bridgeChanged = r.hints.bridge.changed()
-		case <-ticker.C:
+		case <-tickerC:
 		}
 
 		if rank == 0 {

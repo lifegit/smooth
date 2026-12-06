@@ -61,6 +61,7 @@ func watchNetworkChanges(ctx context.Context, changes *networkChanges) {
 			return
 		}
 		if hasNetworkChange(buffer[:n]) {
+			invalidateThunderboltInterfaceCache()
 			if debounce == nil {
 				debounce = time.AfterFunc(settleTime, changes.notify)
 			} else {

@@ -15,6 +15,7 @@ const discoveryPort = "42182"
 
 type localLink struct {
 	index  int
+	name   string
 	ip     net.IP
 	subnet *net.IPNet
 	kind   string
@@ -22,6 +23,7 @@ type localLink struct {
 
 func links() []localLink {
 	interfaces, _ := net.Interfaces()
+	tbName := thunderboltInterfaceName()
 	var result []localLink
 	for _, i := range interfaces {
 		if i.Flags&(net.FlagUp|net.FlagBroadcast) != (net.FlagUp|net.FlagBroadcast) ||
@@ -30,25 +32,31 @@ func links() []localLink {
 			continue
 		}
 		kind := "lan"
-		if i.Name == "bridge0" {
+		if i.Name == tbName {
 			kind = "thunderbolt"
 		}
 		addresses, _ := i.Addrs()
 		for _, address := range addresses {
 			subnet, ok := address.(*net.IPNet)
 			if ok && subnet.IP.To4() != nil {
-				result = append(result, localLink{i.Index, subnet.IP.To4(), subnet, kind})
+				result = append(result, localLink{
+					index:  i.Index,
+					name:   i.Name,
+					ip:     subnet.IP.To4(),
+					subnet: subnet,
+					kind:   kind,
+				})
 			}
 		}
 	}
 	return result
 }
 
-func socketControl(index int, broadcast bool) func(string, string, syscall.RawConn) error {
+func socketControl(index int, ipv6, broadcast bool) func(string, string, syscall.RawConn) error {
 	return func(_, _ string, raw syscall.RawConn) error {
 		var optionErr error
 		if err := raw.Control(func(fd uintptr) {
-			optionErr = configureSocket(fd, index, broadcast)
+			optionErr = configureSocket(fd, index, ipv6, broadcast)
 		}); err != nil {
 			return err
 		}
@@ -65,19 +73,30 @@ func (link localLink) broadcast() net.IP {
 }
 
 func (link localLink) udp(broadcast bool) (net.PacketConn, error) {
-	lc := net.ListenConfig{Control: socketControl(link.index, broadcast)}
+	lc := net.ListenConfig{Control: socketControl(link.index, false, broadcast)}
 	return lc.ListenPacket(context.Background(), "udp4", net.JoinHostPort(link.ip.String(), "0"))
 }
 
-func respondDiscovery(conn net.PacketConn) error {
-	var buffer [128]byte
+func respondDiscovery(conn net.PacketConn, fingerprint string) error {
+	var buffer [256]byte
 	for {
 		n, from, err := conn.ReadFrom(buffer[:])
 		if err != nil {
 			return err
 		}
 		request := strings.Split(string(buffer[:n]), " ")
-		if len(request) != 2 || request[0] != "mini-connector/1" || len(request[1]) != 32 {
+		var token string
+		v2 := false
+		switch {
+		case len(request) == 2 && request[0] == "mini-connector/1" && len(request[1]) == 32:
+			token = request[1]
+		case len(request) == 3 && request[0] == "mini-connector/2" && len(request[1]) == 32:
+			if fingerprint != "" && request[2] != fingerprint {
+				continue
+			}
+			token = request[1]
+			v2 = true
+		default:
 			continue
 		}
 		peer := from.(*net.UDPAddr)
@@ -87,14 +106,18 @@ func respondDiscovery(conn net.PacketConn) error {
 			}
 			reply, err := link.udp(false)
 			if err == nil {
-				reply.WriteTo([]byte(request[1]+" "+link.kind), peer)
+				payload := token + " " + link.kind
+				if v2 && fingerprint != "" {
+					payload += " " + fingerprint
+				}
+				reply.WriteTo([]byte(payload), peer)
 				reply.Close()
 			}
 		}
 	}
 }
 
-func discover(link localLink, kind, gatewayPort string, trace bool) []path {
+func discover(link localLink, kind, gatewayPort, fingerprint string, trace bool) []path {
 	conn, err := link.udp(true)
 	if err != nil {
 		if trace {
@@ -113,16 +136,20 @@ func discover(link localLink, kind, gatewayPort string, trace bool) []path {
 	token := hex.EncodeToString(nonce[:])
 	target := &net.UDPAddr{IP: link.broadcast(), Port: 42182}
 	conn.SetDeadline(time.Now().Add(350 * time.Millisecond))
+	payload := "mini-connector/1 " + token
+	if fingerprint != "" {
+		payload = "mini-connector/2 " + token + " " + fingerprint
+	}
 	if trace {
 		log.Printf("discover %s if=%d: UDP %s -> %s", kind, link.index, conn.LocalAddr(), target)
 	}
-	if _, err := conn.WriteTo([]byte("mini-connector/1 "+token), target); err != nil {
+	if _, err := conn.WriteTo([]byte(payload), target); err != nil {
 		if trace {
 			log.Printf("discover %s: send request: %v", kind, err)
 		}
 		return nil
 	}
-	var buffer [128]byte
+	var buffer [256]byte
 	var paths []path
 	seen := make(map[string]bool)
 	for {
@@ -135,13 +162,22 @@ func discover(link localLink, kind, gatewayPort string, trace bool) []path {
 		}
 		peer := from.(*net.UDPAddr).IP
 		peerIP := peer.String()
-		replyToken, replyKind, _ := strings.Cut(string(buffer[:n]), " ")
+		fields := strings.Fields(string(buffer[:n]))
+		var replyToken, replyKind, replyFP string
+		if len(fields) >= 2 {
+			replyToken, replyKind = fields[0], fields[1]
+		}
+		if len(fields) >= 3 {
+			replyFP = fields[2]
+		}
 		var reject string
 		switch {
 		case replyToken != token:
 			reject = "request token mismatch"
 		case replyKind != kind:
 			reject = "link kind mismatch"
+		case fingerprint != "" && replyFP != "" && replyFP != fingerprint:
+			reject = "host fingerprint mismatch"
 		case !link.subnet.Contains(peer):
 			reject = "outside the interface subnet"
 		case seen[peerIP]:
@@ -158,6 +194,10 @@ func discover(link localLink, kind, gatewayPort string, trace bool) []path {
 			log.Printf("discover %s if=%d: accepted UDP reply from %s", kind, link.index, from)
 		}
 		paths = append(paths, path{kind, net.JoinHostPort(peerIP, gatewayPort), link})
+		// Matched the paired Host by fingerprint: return immediately instead of waiting out the 350ms deadline.
+		if fingerprint != "" && replyFP == fingerprint {
+			return paths
+		}
 		if len(paths) == 16 {
 			return paths
 		}
@@ -192,7 +232,7 @@ func advertisedBridgePaths(interfaces []localLink, addressList, port string) []p
 	return paths
 }
 
-func localPaths(kind, port string, trace bool) []path {
+func localPaths(kind, port, fingerprint string, trace bool) []path {
 	interfaces := links()
 	results := make(chan []path, len(interfaces))
 	count := 0
@@ -202,7 +242,7 @@ func localPaths(kind, port string, trace bool) []path {
 			continue
 		}
 		count++
-		go func(link localLink) { results <- discover(link, kind, port, trace) }(link)
+		go func(link localLink) { results <- discover(link, kind, port, fingerprint, trace) }(link)
 	}
 	if trace && count == 0 {
 		log.Printf("discover %s: no eligible IPv4 interface", kind)

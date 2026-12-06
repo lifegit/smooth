@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log"
 	"net"
@@ -19,10 +18,8 @@ import (
 )
 
 const (
-	openVPNProtocol    = "smooth-openvpn/1"
-	routeHintsProtocol = "smooth-route-hints/1"
-	openVPNFile        = "openvpn-addresses"
-	maxOpenVPNHint     = 512
+	openVPNFile    = "openvpn-addresses"
+	maxOpenVPNHint = 512
 )
 
 type routeHints struct {
@@ -170,24 +167,26 @@ func savePairedOpenVPN(hostDir, value string) {
 	if dir == "" || value == "" {
 		return
 	}
-	if err := writePrivateFile(dir, filepath.Join(dir, openVPNFile), []byte(value)); err != nil {
+	fp := resolvePrimaryPeerFP(dir)
+	if fp == "" {
+		return
+	}
+	if err := updatePeerRecord(dir, fp, func(rec *peerRecord) {
+		rec.OpenVPN = value
+	}); err != nil {
 		log.Printf("save OpenVPN addresses: %v", err)
 	}
 }
 
 func pairedOpenVPN(dir string) string {
-	file, err := os.Open(filepath.Join(dir, openVPNFile))
-	if errors.Is(err, os.ErrNotExist) {
+	fp := resolvePrimaryPeerFP(dir)
+	if fp == "" {
 		return ""
 	}
-	if err != nil {
-		log.Printf("read paired OpenVPN addresses: %v", err)
+	migrateLegacyPeerFiles(dir, fp)
+	rec, ok := getPeerRecord(dir, fp)
+	if !ok {
 		return ""
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxOpenVPNHint+1))
-	if err != nil || len(data) > maxOpenVPNHint {
-		return ""
-	}
-	return strings.Join(parseLinkAddresses(strings.TrimSpace(string(data))), ",")
+	return strings.Join(parseLinkAddresses(strings.TrimSpace(rec.OpenVPN)), ",")
 }

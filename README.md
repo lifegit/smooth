@@ -1,152 +1,106 @@
 # Smooth 网络丝滑连接器
 
-把你的多条链路汇总起来，自动升级降级链路。
+把你的多条链路汇总起来，自动升级降级链路，支持 Mac ↔ Mac 双向互连与 Android 连 Mac。
 
 ## 原理
 
 ```text
-Client 上的 SSH / RustDesk
+任意一端的 SSH (:22) / RustDesk (:21118) / Web (:3000) / 任意 TCP 服务
+            ↓ 访问对端 .local 域名 (smooth 运行时本机 lo0 自动接管到 127.0.0.2)
+本机 smooth (pf 全端口透明转发 -> 127.0.0.2:42180；Android 用 127.0.0.1:2222 / 2223)
+            ↓ 走当前最优可用链路 (mTLS 1.3 + 会话无感热迁移)
+对端 smooth (:42181)
             ↓
-Client 上的 smooth
-            ↓ 走一条可用链路
-Host 上的 smooth
-            ↓
-Host 上的 SSH / RustDesk
+对端本机任意 TCP 端口 (127.0.0.1:<原始目标端口>)
 ```
 
-Client 上的 smooth 负责选路，Host 上的 smooth 负责把连接交给对应的服务。
+- `smooth` 运行时，仅在本机 `lo0`（`LocalOnly`）接管对端 `.local` 域名，**不广播到局域网**，所有 TCP 端口透明进入无感迁移隧道；
+- `smooth` 停止后，本机接管在 1 秒内自动撤销，同一域名无缝回退为局域网直连，**上层应用无需修改任何配置**。
 
 ### 链路设置
 
 | 默认顺序 | `-priority` 参数值 | 启用方式 |
 | --- | --- | --- |
-| 1. 雷电 | `thunderbolt` | 两台 Mac 启用「Thunderbolt 网桥」，插线后用 UDP 广播发现。已有会话时，也可用 Host 通过该会话报告的雷电网桥地址。 |
-| 2. 局域网 | `lan` | 同一 IPv4 局域网自动发现。广播受限时，加`-lan IP` (填 host 的当前局域网 IP)。 |
-| 3. OpenVPN | `openvpn` | 两端先连上可互访的 VPN。Host 上的 Tunnelblick 地址可自动发现，也可用 `-openvpn IP` 手动指定。 |
-| 4. Tailscale | `tailscale` | 两端连上可互访的 tailnet。客户端从配对目录读取地址，无需加参数。 |
+| 1. 雷电 | `thunderbolt` | 两台 Mac 启用「Thunderbolt 网桥」，动态识别雷电网桥接口，插线后通过 macOS Bonjour（支持 IPv4 与 IPv6 Link-Local）或 UDP 广播自动发现。已有会话时，也可用对端报告的雷电网桥地址。 |
+| 2. 局域网 | `lan` | 同一局域网自动发现（macOS 优先走 Bonjour，UDP 广播兜底；Android 走 UDP 广播）。广播/组播受限时，加 `-lan IP`。 |
+| 3. AWDL | `awdl` | 仅 Mac ↔ Mac 可用，适合两台 Mac 在附近但无雷电线、或公司 Wi-Fi 开启客户端隔离的场景。平时在雷电/局域网下不启用，仅当更高优先级不可用时按需开启 P2P 发现。 |
+| 4. OpenVPN | `openvpn` | 两端先连上可互访的 VPN。macOS 上的 Tunnelblick 地址可自动发现并同步，也可用 `-openvpn IP` 手动指定。 |
+| 5. Tailscale | `tailscale` | 两端连上可互访的 tailnet。配对时自动双向同步地址，无需加参数，也可用 `-tailscale` 覆盖。 |
 
-默认参数为 `-priority thunderbolt,lan,openvpn,tailscale`，按从左到右的顺序尝试。省略的链路禁用，例如 `-priority lan,tailscale` 只尝试局域网和 Tailscale。
+默认参数为 `-priority thunderbolt,lan,awdl,openvpn,tailscale`，按从左到右的顺序尝试。
 
-- Host 会通过已连通的 smooth 会话报告 OpenVPN 地址。若只有 OpenVPN 可用，使用 Host 在 VPN 连通时生成或更新的 `.client/`，也可以直接指定 `-openvpn`。
-- 切换时可能短暂停顿。进入重连后，smooth 最多尝试恢复约 30 秒。应用先超时、Host 重启或恢复超时，都需要重新连接。OpenVPN 和 Tailscale 仍由各自的应用建立连接。
+- 所有持久化凭据、对端地址和上次成功连通路径均默认收口在 **`~/Library/Application Support/Smooth/`**（权限 `0700` / `0600`）。
+- 切换采用**先连后断**：升级探测不影响当前连接；断线重连后最多尝试恢复约 60 秒，并补发尚未确认的数据。
 
 ### 链路升级
 
-连接正常时，Client 只探测比当前链路优先级更高的候选。找到可用链路后，现有会话会切过去。
-
-| 当前链路（默认顺序） | 探测 |
-| --- | --- |
-| 雷电 | 无 |
-| 局域网 | 雷电 |
-| OpenVPN | 雷电、局域网 |
-| Tailscale | 雷电、局域网、OpenVPN |
-
-macOS 网卡状态或 IP 地址变化、Host 报告新的雷电或 OpenVPN 地址都会触发升级探测。另每 15 秒补查一次。
-
-### 链路降级
-
-当前链路断开后，Client 按 `-priority` 从头尝试，找到可用链路后继续原会话，并补发尚未确认的数据。
+连接正常时，只探测比当前链路优先级更高的候选。macOS 下由 Bonjour 事件、网卡状态/IP 变化以及对端上报地址实时触发升级探测；仅当更高优先级包含 `openvpn`（或 Android 等非 Bonjour 环境）时，才启用每 15 秒一次的定时补查。
 
 
 ## CLI 命令
 
 | 命令 | 用途 |
 | --- | --- |
-| `init` | 生成 Host 和 Client 的配对凭据。 |
-| `host` | 启动主机端，接收连接并转发给 SSH 或 RustDesk。 |
-| `client` | 启动客户端，提供 SSH 和 RustDesk 的本地入口。 |
-| `proxy-ssh` | 供 OpenSSH 的 `ProxyCommand` 按需启动 SSH 代理。 |
-| `status` | 分别统计当前用户的 Host 入站和 Client 出站会话，显示各自的链路和状态。 |
-| `install` | 安装全局命令，并启用或取消 macOS 自启。 |
+| `pair` | 一次性 6 位配对码双向配对（免拷证书，自动同步对端 `.local` 主机名与 VPN 地址，支持热生效）。 |
+| `run` | 启动连接器：macOS 默认双向（全端口透明接管对端 `.local` 域名，支持 `-alias` 覆盖）；Android 默认 `-client-only`（监听 `127.0.0.1:2222/2223`）。 |
+| `status` | 查看当前接管的 `.local` 别名，以及入站/出站会话的端口、链路和状态。 |
+| `install` | 一键安装全局命令 `/usr/local/bin/smooth` 并启用 macOS 开机自启（含入站守护进程、轻量 `pf` 透明转发助手与登录后 `Smooth.app` 出站代理）。 |
 
 各命令的参数通过 `-h` 查看。
 
 
-## Host 主机端
+## 快速开始
 
-在项目目录执行：
-
-```sh
-# 编译 Apple Silicon 版本
-GOOS=darwin GOARCH=arm64 go build -o smooth-apple .
-# 只首次执行一次，生成配对凭据。`.host` 留在 Host，`.client` 整个复制到 Client。
-./smooth-apple init
-# 每次需要启动主机端时运行。读取凭证并持续网络发现服务。
-./smooth-apple host
-```
-
-- `init` 默认在当前目录生成 `.host/` 和 `.client/`。用 `-dir` 可指定生成位置。
-- Host 监听 TCP `42181` 接收连接，监听 UDP `42182` 响应雷电和局域网自动发现。SSH 和 RustDesk 客户端无需填写这两个端口。
-- 按 `Ctrl+C` 可退出 Host 或 Client，并释放该进程监听的端口。
-- 按需打开：
-  - **SSH**：在 Mac 打开「系统设置 → 通用 → 共享」，点「远程登录」旁的 ⓘ，打开「远程登录」。在「允许访问」里选「仅这些用户」，添加用于 SSH 登录的账号（例如 `yxs`）。[Apple 设置说明](https://support.apple.com/zh-cn/guide/mac-help/mchlp1066/mac)
-  - **RustDesk**：在 Mac 打开「RustDesk → 设置 → 安全」，在安全选项里开启「允许直接 IP 访问」，端口保留默认的 `21118`。[RustDesk 设置说明](https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/#direct-server)
-
-### install 安装和自启
-
-- `install` 安装全局命令并启用自启，传入参数可直接运行，未传入需交互。
-- 若对应的 Host 或 Client 已由 `launchd` 管理，重新安装会重启该服务，当前会话需要重连。
-- 如果没有对应的 `launchd` 服务，端口又已被手动启动的实例占用，自启任务会等到下次开机或登录。取消自启会停止对应的 `launchd` 服务，并保留程序和凭据。
-- 程序安装到 `/usr/local/bin/smooth`，之后可在任意目录运行 `smooth`。手动运行 Host、Client 或 SSH 代理时，当前目录没有凭据会自动使用安装目录里的凭据。
-
-凭据：
-- **Host** 开机启动。凭据从 `.host/` 自动复制到 `/Library/Application Support/Smooth/.host/`。
-- **Client** 登录后从 `~/Applications/Smooth.app` 启动。启动时主动检查本地网络。macOS 弹出权限提示时，允许 Smooth 访问本地网络。凭据自动复制到 `~/Library/Application Support/Smooth/.client/`。
-
-
-## Client 客户端
-
-### MacBook Pro
+### 1. 编译
 
 ```sh
-# 编译 Intel Mac 版本
-GOOS=darwin GOARCH=amd64 go build -o smooth-intel .
-```
+# Apple Silicon Mac（启用 CGO 以支持 Bonjour + AWDL）
+CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -o ~/smooth/smooth-apple .
 
-将 `smooth-intel` 和完整的 `.client/` 目录复制到 Client，放在同一目录。在终端进入该目录后运行：
+# Intel Mac（启用 CGO 以支持 Bonjour + AWDL）
+CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -o smooth-intel .
 
-```sh
-./smooth-intel client
-```
-
-#### SSH
-
-将下面配置加入 `~/.ssh/config`，把 `User` 设为 Host 上允许远程登录的账号，再执行 `ssh smooth`：
-
-```sshconfig
-Host smooth
-User root
-HostName 127.0.0.1
-Port 2222
-```
-
-ProxyCommand 还可以按需启动的 SSH 代理（上述二选一）。每次执行 ssh smooth，OpenSSH 会临时启动 smooth 来选路和转发。这样可以只在用 SSH 时自动启动连接器，也无需提前运行  `./smooth-intel client` 长期监听端口。
-
-```sshconfig
-Host smooth
-User root
-ProxyCommand "$HOME/smooth/smooth-intel" proxy-ssh -dir "$HOME/smooth/.client"
-```
-
-#### RustDesk
-
-RustDesk 客户端填 `127.0.0.1:2223`。
-
-### Android
-
-```sh
-# 编译 ARM64 版本
+# Android / Termux（纯 Go 零 CGO）
 CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -o smooth-android-arm64 .
 ```
 
-`smooth-android-arm64` 和 `.client` 复制到  [Termux](https://github.com/termux/termux-app#installation) 的私有目录，运行：
+### 2. 一次配对（默认保存在 `~/Library/Application Support/Smooth/`）
 
 ```sh
-chmod 700 smooth-android-arm64
-./smooth-android-arm64 client -priority lan,tailscale
+# 机器 A（如 Mac mini）
+~/smooth/smooth-apple pair
+# 输出 6 位配对码，例如 482-915
+
+# 机器 B（如 MacBook Pro 或 Android）
+~/smooth/smooth-intel pair 482915
+# 跨网配对可加 -host <机器 A IP>
 ```
 
- - SSH 和 RustDesk 使用同样的地址和端口。
- - 若手机无法解析 `smooth.localhost`，用 `127.0.0.1`。
- - 局域网自动发现失败，且希望走局域网时追加 `-lan` ，填主机端当前的局域网 IP」。
- - Android 同一用户只能启用一个系统 VPN，OpenVPN 和 Tailscale 需在对应 App 中手动切换。
+配对一次后，两台 Mac 自动互信并交换 Tailscale / OpenVPN 地址，之后**双向互连**。同一台 Mac 可多次 `pair` 配对多台设备，且运行中的服务自动热重载生效，无需重启。
+
+### 3. 运行与开机自启
+
+- **手动运行**：
+  - Mac 上直接一条命令双向运行：`~/smooth/smooth-apple run`
+  - Android (Termux) 上直接运行：`./smooth-android-arm64 run -priority lan,tailscale`（默认自动 `-client-only`，不监听 `42181`）
+- **macOS 一键开机自启**：
+  ```sh
+  ~/smooth/smooth-apple install
+  ```
+  一条命令同时配置：
+  1. 系统级 `LaunchDaemon`（`smooth run -host-only`）：**重启未登录桌面即可被 SSH 连上**；
+  2. 用户级 `LaunchAgent`（`~/Applications/Smooth.app` 运行 `smooth run -client-only -request-local-network`）：登录桌面后本机 `2222`/`2223` 代理自动就绪。
+  - 取消自启：`smooth install disable`
+
+### 4. SSH、RustDesk 与任意端口使用
+
+- **SSH**（无需修改端口或 `ProxyCommand`，开不开 `smooth` 都一样）：
+  ```sh
+  ssh <你的用户名>@<对端主机名>.local
+  ```
+- **RustDesk**：客户端直接填 `<对端主机名>.local`（默认端口 `21118`，被连端需在 RustDesk 设置里开启「允许直接 IP 访问」）。
+- **任意其他 TCP 服务（Web / VNC / 数据库等）**：直接访问 `<对端主机名>.local:<端口>`，自动走 `smooth` 隧道与无感热迁移，无需任何额外配置。
+- **Android (Termux)**：继续使用 `127.0.0.1:2222`（SSH）和 `127.0.0.1:2223`（RustDesk）。
+- **macOS 远程登录**：在「系统设置 → 通用 → 共享」打开「远程登录」。
+
+> 更多架构细节见 [docs/README.md](docs/README.md)。
