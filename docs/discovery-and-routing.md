@@ -103,7 +103,7 @@ macOS `mDNSResponder` 在返回多接口 `.local` 解析结果时，按底层接
 - `startLocalAlias()`（`bonjour_darwin.go`）通过 `DNSServiceCreateConnection` + `DNSServiceRegisterRecord` 注册一条 `A` 记录 `<peer>.local -> 127.0.0.2`，携带 `kDNSServiceInterfaceIndexLocalOnly` 与 `kDNSServiceFlagsShared` 标志：
   - 仅在本机生效，不向任何物理网卡发送组播包，不会导致局域网内对端设备触发 mDNS 冲突改名；
   - 进程退出或崩溃时 `mDNSResponder` 自动回收该连接对应的记录，1 秒内回退为局域网直连。
-- 接管域名规则：默认接管对端系统名（`peers.json[<fingerprint>].hostname`，并随 Bonjour 发现新 `hosttarget` 自动热更新），同时支持额外接管一个自定义短别名（`-alias` 参数或 `peers.json[<fingerprint>].alias`，例如 `mbp.local`），两者并行指向 `127.0.0.2`。
+- 接管域名规则：默认接管对端系统本地域名（`peers.json[<fingerprint>].hostname`，并随 Bonjour 发现新 `hosttarget` 自动热更新）；如需无 `.local` 的自定义短名（如浏览器直接访问 `http://mini:5174`），在 `/etc/hosts` 中添加 `127.0.0.2 mini` 即可。
 
 ### 6.3 权限分离的 `pf + DIOCNATLOOK` 全端口透明转发
 为了既能拦截特权端口（如 `:22`）又不破坏 macOS 15+ 对 `Smooth.app`（普通用户）的 Local Network Privacy 权限，采用「极薄 root Helper + 普通用户代理」分离架构（`pf_darwin.go`）：

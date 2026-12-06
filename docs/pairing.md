@@ -63,4 +63,4 @@ sequenceDiagram
 所有配对产出的文件均以 `0600` 权限保存在同一凭据目录（macOS 默认 `~/Library/Application Support/Smooth/`，目录权限 `0700`）：
 - `cert.pem` / `key.pem`：本机双向对等证书与私钥
 - `peer.pem`：已信任对端证书集合（支持多设备追加）
-- `peers.json`：按 16 位证书指纹索引的对端元数据集合（统一收口 `hostname`、`alias`、`tailscale`、`openvpn`、`lastRoute`，自动兼容迁移旧版零散文件）
+- `peers.json`：按 16 位证书指纹索引的对端元数据集合（统一收口 `hostname`、`tailscale`、`openvpn`、`lastRoute`，自动兼容迁移旧版零散文件）

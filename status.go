@@ -123,10 +123,9 @@ func readSessionSnapshot(file string, now time.Time) (sessionSnapshot, bool) {
 }
 
 type aliasSnapshot struct {
-	Hostname  string   `json:"Hostname,omitempty"`
-	Hostnames []string `json:"Hostnames,omitempty"`
-	Loopback  string   `json:"Loopback"`
-	Mode      string   `json:"Mode"`
+	Hostname string
+	Loopback string
+	Mode     string
 }
 
 type aliasStatus struct {
@@ -134,21 +133,15 @@ type aliasStatus struct {
 	done      chan struct{}
 }
 
-func startAliasStatus(dir string, hostnames []string, loopback, mode string) *aliasStatus {
-	var clean []string
-	for _, h := range hostnames {
-		if h != "" {
-			clean = append(clean, h)
-		}
-	}
-	if dir == "" || len(clean) == 0 {
+func startAliasStatus(dir, hostname, loopback, mode string) *aliasStatus {
+	if dir == "" || hostname == "" {
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil
 	}
 	file := filepath.Join(dir, "alias.json")
-	data, err := json.Marshal(aliasSnapshot{Hostname: clean[0], Hostnames: clean, Loopback: loopback, Mode: mode})
+	data, err := json.Marshal(aliasSnapshot{Hostname: hostname, Loopback: loopback, Mode: mode})
 	if err != nil {
 		return nil
 	}
@@ -193,10 +186,7 @@ func readAliasSnapshot(dir string, now time.Time) (aliasSnapshot, bool) {
 	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&snap); err != nil {
 		return aliasSnapshot{}, false
 	}
-	if len(snap.Hostnames) == 0 && snap.Hostname != "" {
-		snap.Hostnames = []string{snap.Hostname}
-	}
-	return snap, len(snap.Hostnames) > 0 && snap.Loopback != ""
+	return snap, snap.Hostname != "" && snap.Loopback != ""
 }
 
 func printSessionStatus(out io.Writer, dir string) error {
@@ -206,7 +196,7 @@ func printSessionStatus(out io.Writer, dir string) error {
 		if mode == "" {
 			mode = "transparent"
 		}
-		if _, err := fmt.Fprintf(out, "Alias: %s -> %s (%s)\n", strings.Join(snap.Hostnames, ", "), snap.Loopback, mode); err != nil {
+		if _, err := fmt.Fprintf(out, "Host: %s -> %s (%s)\n", snap.Hostname, snap.Loopback, mode); err != nil {
 			return err
 		}
 	}

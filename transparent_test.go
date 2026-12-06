@@ -120,7 +120,7 @@ func TestNormalizeLocalAliasAndStatus(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	st := startAliasStatus(dir, []string{"my-macbook.local", "mbp.local"}, "127.0.0.2", "transparent all TCP ports")
+	st := startAliasStatus(dir, "my-macbook.local", "127.0.0.2", "transparent all TCP ports")
 	defer st.close()
 
 	var out bytes.Buffer
@@ -128,7 +128,7 @@ func TestNormalizeLocalAliasAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := out.String()
-	if !strings.Contains(text, "Alias: my-macbook.local, mbp.local -> 127.0.0.2 (transparent all TCP ports)") {
+	if !strings.Contains(text, "Host: my-macbook.local -> 127.0.0.2 (transparent all TCP ports)") {
 		t.Fatalf("unexpected status output:\n%s", text)
 	}
 }

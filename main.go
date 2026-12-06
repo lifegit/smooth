@@ -225,16 +225,12 @@ func run(ctx context.Context, args []string) error {
 	defaultDir := defaultSmoothDir()
 	dir := flags.String("dir", defaultDir, "credential directory")
 	port := flags.String("port", gatewayPort, "peer gateway TCP port")
-	var vpn, tailscale, lan, alias, order *string
+	var vpn, tailscale, lan, order *string
 	var traceDiscovery, requestLocalNetwork, hostOnly, clientOnly bool
 	flags.BoolVar(&hostOnly, "host-only", false, "only accept inbound connections (for boot-time daemon)")
 	flags.BoolVar(&clientOnly, "client-only", false, "only open outbound local proxy without listening on gateway port")
 	if runtime.GOOS == "darwin" {
 		flags.BoolVar(&requestLocalNetwork, "request-local-network", false, "check local network access at startup")
-		alias = flags.String("alias", "", "override the peer .local hostname to take over locally")
-	} else {
-		empty := ""
-		alias = &empty
 	}
 	flags.BoolVar(&traceDiscovery, "trace-discovery", os.Getenv("SMOOTH_TRACE_DISCOVERY") == "1", "log discovery replies and connection attempts")
 	order = flags.String("priority", defaultPriority, "comma-separated paths to try in order")
@@ -398,12 +394,8 @@ func run(ctx context.Context, args []string) error {
 	defer transparentListener.Close()
 	log.Printf("transparent proxy listening on %s:%s (all TCP ports)", transparentLoopbackIP, transparentListenPort)
 
-	extraAlias := normalizeLocalAlias(*alias)
-	if extraAlias == "" {
-		extraAlias = pairedPeerAlias(routeDir, clientFP)
-	}
 	initialHost := pairedPeerHost(routeDir, clientFP)
-	go watchPeerAlias(ctx, routeDir, clientFP, statusDir, cache, initialHost, extraAlias)
+	go watchPeerAlias(ctx, routeDir, clientFP, statusDir, cache, initialHost)
 
 	totalWorkers := 1
 	if enableHost {
@@ -444,52 +436,32 @@ func run(ctx context.Context, args []string) error {
 	return err
 }
 
-func watchPeerAlias(ctx context.Context, credDir, fingerprint, statusDir string, cache *discoveryCache, initialHost, extraAlias string) {
-	extraAlias = normalizeLocalAlias(extraAlias)
+func watchPeerAlias(ctx context.Context, credDir, fingerprint, statusDir string, cache *discoveryCache, initialHost string) {
 	var currentHost string
-	var stopHost, stopExtra func()
+	var stopHost func()
 	var st *aliasStatus
-
-	refreshStatus := func() {
-		if st != nil {
-			st.close()
-			st = nil
-		}
-		var names []string
-		if currentHost != "" {
-			names = append(names, currentHost)
-		}
-		if extraAlias != "" && !strings.EqualFold(extraAlias, currentHost) {
-			names = append(names, extraAlias)
-		}
-		if len(names) > 0 {
-			st = startAliasStatus(statusDir, names, transparentLoopbackIP, "transparent all TCP ports")
-		}
-	}
 
 	switchHost := func(host string) {
 		host = normalizeLocalAlias(host)
 		if host == "" || strings.EqualFold(host, currentHost) {
 			return
 		}
+		if st != nil {
+			st.close()
+			st = nil
+		}
 		if stopHost != nil {
 			stopHost()
 			stopHost = nil
 		}
-		if strings.EqualFold(host, extraAlias) {
-			currentHost = host
-			refreshStatus()
-			return
-		}
 		fn, ok := startLocalAlias(ctx, host, transparentLoopbackIP)
 		if !ok {
 			currentHost = ""
-			refreshStatus()
 			return
 		}
 		stopHost = fn
 		currentHost = host
-		refreshStatus()
+		st = startAliasStatus(statusDir, host, transparentLoopbackIP, "transparent all TCP ports")
 	}
 
 	defer func() {
@@ -499,17 +471,8 @@ func watchPeerAlias(ctx context.Context, credDir, fingerprint, statusDir string,
 		if stopHost != nil {
 			stopHost()
 		}
-		if stopExtra != nil {
-			stopExtra()
-		}
 	}()
 
-	if extraAlias != "" {
-		if fn, ok := startLocalAlias(ctx, extraAlias, transparentLoopbackIP); ok {
-			stopExtra = fn
-			refreshStatus()
-		}
-	}
 	if initialHost != "" {
 		switchHost(initialHost)
 	}

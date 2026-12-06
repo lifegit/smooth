@@ -14,7 +14,6 @@ const peersFile = "peers.json"
 
 type peerRecord struct {
 	Hostname  string      `json:"hostname,omitempty"`
-	Alias     string      `json:"alias,omitempty"`
 	Loopback  string      `json:"loopback,omitempty"`
 	Tailscale []string    `json:"tailscale,omitempty"`
 	OpenVPN   string      `json:"openvpn,omitempty"`
@@ -76,24 +75,6 @@ func getPeerRecord(dir, fingerprint string) (peerRecord, bool) {
 	peers := loadPeersLocked(dir)
 	rec, ok := peers[fingerprint]
 	return rec, ok
-}
-
-func pairedPeerAlias(dir, fingerprint string) string {
-	if dir == "" {
-		return ""
-	}
-	if fingerprint == "" {
-		fingerprint = resolvePrimaryPeerFP(dir)
-	}
-	if fingerprint == "" {
-		return ""
-	}
-	migrateLegacyPeerFiles(dir, fingerprint)
-	rec, ok := getPeerRecord(dir, fingerprint)
-	if !ok {
-		return ""
-	}
-	return normalizeLocalAlias(rec.Alias)
 }
 
 func resolvePrimaryPeerFP(dir string) string {
