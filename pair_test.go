@@ -56,16 +56,16 @@ func TestPairEndToEndBidirectionalAndHotReload(t *testing.T) {
 	if err := pairOnce(peerB, "482915", "482915", []string{"100.64.0.20"}, "10.8.0.9"); err != nil {
 		t.Fatalf("pair A<->B: %v", err)
 	}
-	if got := pairedTailscaleAddresses(peerB); len(got) != 2 || got[0] != "100.64.0.10" {
+	if got := pairedTailscaleAddresses(peerB, ""); len(got) != 2 || got[0] != "100.64.0.10" {
 		t.Fatalf("unexpected peerB tailscale addresses: %+v", got)
 	}
-	if got := pairedOpenVPN(peerB); got != "10.8.0.2" {
+	if got := pairedOpenVPN(peerB, ""); got != "10.8.0.2" {
 		t.Fatalf("unexpected peerB openvpn address: %q", got)
 	}
-	if got := pairedTailscaleAddresses(peerA); len(got) != 1 || got[0] != "100.64.0.20" {
+	if got := pairedTailscaleAddresses(peerA, ""); len(got) != 1 || got[0] != "100.64.0.20" {
 		t.Fatalf("unexpected peerA tailscale addresses: %+v", got)
 	}
-	if got := pairedOpenVPN(peerA); got != "10.8.0.9" {
+	if got := pairedOpenVPN(peerA, ""); got != "10.8.0.9" {
 		t.Fatalf("unexpected peerA openvpn address: %q", got)
 	}
 

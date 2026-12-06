@@ -272,7 +272,8 @@ func run(ctx context.Context, args []string) error {
 	enableClient := !hostOnly
 
 	var hostTLS, clientTLS *tls.Config
-	var hostFP, clientFP string
+	var hostFP string
+	var peerFPs []string
 	if enableHost {
 		hostTLS, err = tlsConfig(*dir, true)
 		if err != nil {
@@ -288,9 +289,9 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		clientFP, err = hostFingerprint(*dir, false)
+		peerFPs, err = peerFingerprints(*dir)
 		if err != nil {
-			log.Printf("peer fingerprint: %v", err)
+			return fmt.Errorf("read peer fingerprints: %w", err)
 		}
 	}
 
@@ -309,7 +310,6 @@ func run(ctx context.Context, args []string) error {
 		defer listener.Close()
 		stopBonjour := startBonjourAdvertiser(ctx, hostFP, number)
 		defer stopBonjour()
-		refreshTailscaleAddresses(*dir)
 		go func() {
 			if err := respondDiscovery(discovery, hostFP); ctx.Err() == nil {
 				log.Print(err)
@@ -318,13 +318,11 @@ func run(ctx context.Context, args []string) error {
 		}()
 		log.Printf("host listening on TCP %s and UDP %s", *port, discoveryPort)
 		hints := routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}}
-		initial := runningOpenVPNAddresses(ctx)
-		hints.openVPN.store(initial)
+		hints.openVPN.store(runningOpenVPNAddresses(ctx))
 		hints.bridge.store(thunderboltAddresses())
-		savePairedOpenVPN(*dir, initial)
 		watchCtx, stopWatch := context.WithCancel(ctx)
 		defer stopWatch()
-		go watchRouteHints(watchCtx, hints, *dir, startNetworkChanges(watchCtx))
+		go watchRouteHints(watchCtx, hints, startNetworkChanges(watchCtx))
 		sessions := &hostSessions{byID: make(map[sessionID]*hostSession), statusDir: statusDir, hints: hints, gatewayPort: uint16(number)}
 		defer sessions.close()
 		return accept(ctx, listener, 2*maxSessions, func(conn net.Conn) { serveHost(conn, hostTLS, sessions) })
@@ -349,36 +347,10 @@ func run(ctx context.Context, args []string) error {
 		seen[kind] = true
 		priority[i] = kind
 	}
-	migrateLegacyPeerFiles(*dir, clientFP)
-	var remote []path
 	if *lan != "" {
 		if net.ParseIP(*lan).To4() == nil {
 			return errors.New("-lan requires an IPv4 address")
 		}
-	}
-	if *vpn != "" {
-		remote = append(remote, path{kind: "openvpn", address: net.JoinHostPort(*vpn, *port)})
-	}
-	tailscaleAddresses := []string{*tailscale}
-	if *tailscale == "" {
-		tailscaleAddresses = pairedTailscaleAddresses(*dir)
-	}
-	for _, address := range tailscaleAddresses {
-		if address != "" {
-			remote = append(remote, path{kind: "tailscale", address: net.JoinHostPort(address, *port)})
-		}
-	}
-
-	hints := routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}}
-	hints.openVPN.store(pairedOpenVPN(*dir))
-	cache := newDiscoveryCache()
-	cache.start(ctx, clientFP, traceDiscovery)
-	defer cache.stop()
-	routeDir := *dir
-	routes := routeConfig{
-		tls: clientTLS, port: *port, lan: *lan, remote: remote, priority: priority,
-		statusDir: statusDir, lastRouteDir: routeDir, fingerprint: clientFP, discovery: cache,
-		hints: hints, network: startNetworkChanges(ctx), traceDiscovery: traceDiscovery,
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -394,8 +366,69 @@ func run(ctx context.Context, args []string) error {
 	defer transparentListener.Close()
 	log.Printf("transparent proxy listening on %s:%s (all TCP ports)", transparentLoopbackIP, transparentListenPort)
 
-	initialHost := pairedPeerHost(routeDir, clientFP)
-	go watchPeerAlias(ctx, routeDir, clientFP, statusDir, cache, initialHost)
+	if len(peerFPs) > 0 {
+		migrateLegacyPeerFiles(*dir, peerFPs[0])
+	}
+	loopbacks := ensurePeerLoopbacks(*dir, peerFPs)
+	sharedNetChanges := startNetworkChanges(ctx)
+	peersByIP := make(map[string]*routeConfig, len(peerFPs))
+	var primaryRoutes *routeConfig
+	var caches []*discoveryCache
+	defer func() {
+		for _, c := range caches {
+			c.stop()
+		}
+	}()
+
+	for i, fp := range peerFPs {
+		lb := loopbacks[fp]
+		if lb == "" {
+			continue
+		}
+		if err := registerLoopbackIP(lb); err != nil {
+			log.Printf("register loopback %s for peer %s: %v", lb, fp, err)
+			continue
+		}
+		var remote []path
+		if *vpn != "" && i == 0 {
+			remote = append(remote, path{kind: "openvpn", address: net.JoinHostPort(*vpn, *port)})
+		}
+		tailscaleAddresses := pairedTailscaleAddresses(*dir, fp)
+		if *tailscale != "" && i == 0 {
+			tailscaleAddresses = []string{*tailscale}
+		}
+		for _, address := range tailscaleAddresses {
+			if address != "" {
+				remote = append(remote, path{kind: "tailscale", address: net.JoinHostPort(address, *port)})
+			}
+		}
+
+		hints := routeHints{
+			openVPN:     &linkAddresses{},
+			bridge:      &linkAddresses{},
+			credDir:     *dir,
+			fingerprint: fp,
+		}
+		hints.openVPN.store(pairedOpenVPN(*dir, fp))
+		cache := newDiscoveryCache()
+		cache.start(ctx, fp, traceDiscovery)
+		caches = append(caches, cache)
+
+		rc := &routeConfig{
+			tls: clientTLS, port: *port, lan: *lan, remote: remote, priority: priority,
+			statusDir: statusDir, lastRouteDir: *dir, fingerprint: fp, discovery: cache,
+			hints: hints, network: sharedNetChanges, traceDiscovery: traceDiscovery,
+		}
+		peersByIP[lb] = rc
+		if primaryRoutes == nil {
+			primaryRoutes = rc
+		}
+		initialHost := pairedPeerHost(*dir, fp)
+		go watchPeerAlias(ctx, *dir, fp, lb, statusDir, cache, initialHost)
+	}
+	if primaryRoutes == nil {
+		return errors.New("no paired peers available for outbound routing")
+	}
 
 	totalWorkers := 1
 	if enableHost {
@@ -414,19 +447,23 @@ func run(ctx context.Context, args []string) error {
 				conn.Close()
 				return
 			}
-			origPort, err := lookupOriginalPort(tcpConn)
+			origIP, origPort, err := lookupOriginalDest(tcpConn)
 			if err != nil {
 				log.Printf("transparent lookup failed for %s: %v", conn.RemoteAddr(), err)
 				conn.Close()
 				return
 			}
-			if err := routes.serve(ctx, socketApplication(tcpConn), origPort); err != nil && ctx.Err() == nil {
-				log.Printf(":%d: %v", origPort, err)
+			target := peersByIP[origIP]
+			if target == nil {
+				target = primaryRoutes
+			}
+			if err := target.serve(ctx, socketApplication(tcpConn), origPort); err != nil && ctx.Err() == nil {
+				log.Printf("%s:%d: %v", origIP, origPort, err)
 			}
 		})
 	}()
 	if requestLocalNetwork {
-		go routes.checkLocalNetwork(ctx)
+		go primaryRoutes.checkLocalNetwork(ctx)
 	}
 	err = <-failures
 	cancel()
@@ -436,7 +473,7 @@ func run(ctx context.Context, args []string) error {
 	return err
 }
 
-func watchPeerAlias(ctx context.Context, credDir, fingerprint, statusDir string, cache *discoveryCache, initialHost string) {
+func watchPeerAlias(ctx context.Context, credDir, fingerprint, loopbackIP, statusDir string, cache *discoveryCache, initialHost string) {
 	var currentHost string
 	var stopHost func()
 	var st *aliasStatus
@@ -454,14 +491,14 @@ func watchPeerAlias(ctx context.Context, credDir, fingerprint, statusDir string,
 			stopHost()
 			stopHost = nil
 		}
-		fn, ok := startLocalAlias(ctx, host, transparentLoopbackIP)
+		fn, ok := startLocalAlias(ctx, host, loopbackIP)
 		if !ok {
 			currentHost = ""
 			return
 		}
 		stopHost = fn
 		currentHost = host
-		st = startAliasStatus(statusDir, host, transparentLoopbackIP, "transparent all TCP ports")
+		st = startAliasStatus(statusDir, host, loopbackIP, "transparent all TCP ports")
 	}
 
 	defer func() {

@@ -1,15 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -56,40 +53,6 @@ func localTailscaleAddresses() []string {
 	return addresses
 }
 
-// Locate the side-by-side client directory paired with these host credentials.
-func pairedClientDir(hostDir string) string {
-	hostCert, err := os.ReadFile(filepath.Join(hostDir, "cert.pem"))
-	if err != nil {
-		return ""
-	}
-	clientDir := filepath.Join(filepath.Dir(filepath.Clean(hostDir)), clientDirName)
-	clientPeer, err := os.ReadFile(filepath.Join(clientDir, "peer.pem"))
-	if err != nil || !bytes.Equal(hostCert, clientPeer) {
-		return ""
-	}
-	return clientDir
-}
-
-func refreshTailscaleAddresses(hostDir string) {
-	clientDir := pairedClientDir(hostDir)
-	if clientDir == "" {
-		return
-	}
-	addresses := localTailscaleAddresses()
-	if len(addresses) == 0 {
-		return
-	}
-	fp := resolvePrimaryPeerFP(clientDir)
-	if fp == "" {
-		return
-	}
-	if err := updatePeerRecord(clientDir, fp, func(rec *peerRecord) {
-		rec.Tailscale = addresses
-	}); err != nil {
-		log.Printf("save Tailscale addresses: %v", err)
-	}
-}
-
 func writePrivateFile(dir, target string, data []byte) error {
 	file, err := os.CreateTemp(dir, ".smooth-*")
 	if err != nil {
@@ -103,13 +66,15 @@ func writePrivateFile(dir, target string, data []byte) error {
 	return os.Rename(file.Name(), target)
 }
 
-func pairedTailscaleAddresses(dir string) []string {
-	fp := resolvePrimaryPeerFP(dir)
-	if fp == "" {
+func pairedTailscaleAddresses(dir, fingerprint string) []string {
+	if fingerprint == "" {
+		fingerprint = resolvePrimaryPeerFP(dir)
+	}
+	if fingerprint == "" {
 		return nil
 	}
-	migrateLegacyPeerFiles(dir, fp)
-	rec, ok := getPeerRecord(dir, fp)
+	migrateLegacyPeerFiles(dir, fingerprint)
+	rec, ok := getPeerRecord(dir, fingerprint)
 	if !ok {
 		return nil
 	}

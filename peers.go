@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -88,6 +89,50 @@ func resolvePrimaryPeerFP(dir string) string {
 		return k
 	}
 	return ""
+}
+
+// ensurePeerLoopbacks assigns stable loopback IPs (127.0.0.2, 127.0.0.3, ...)
+// for all fingerprints in order and persists them to peers.json.
+func ensurePeerLoopbacks(dir string, fingerprints []string) map[string]string {
+	result := make(map[string]string, len(fingerprints))
+	if dir == "" || len(fingerprints) == 0 {
+		return result
+	}
+	peersMu.Lock()
+	defer peersMu.Unlock()
+
+	peers := loadPeersLocked(dir)
+	used := make(map[string]bool)
+	for _, fp := range fingerprints {
+		if lb := peers[fp].Loopback; lb != "" && !used[lb] {
+			result[fp] = lb
+			used[lb] = true
+		}
+	}
+	changed := false
+	nextOctet := 2
+	for _, fp := range fingerprints {
+		if result[fp] != "" {
+			continue
+		}
+		for nextOctet <= 254 {
+			candidate := fmt.Sprintf("127.0.0.%d", nextOctet)
+			nextOctet++
+			if !used[candidate] {
+				result[fp] = candidate
+				used[candidate] = true
+				rec := peers[fp]
+				rec.Loopback = candidate
+				peers[fp] = rec
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		_ = savePeersLocked(dir, peers)
+	}
+	return result
 }
 
 // migrateLegacyPeerFiles merges legacy per-field files (tailscale.json,

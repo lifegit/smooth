@@ -4,13 +4,44 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func initCredentials(dir string) (err error) {
+	hostCert, hostKey, err := makeIdentity("host", 1, x509.ExtKeyUsageServerAuth)
+	if err != nil {
+		return err
+	}
+	clientCert, clientKey, err := makeIdentity("client", 2, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	for _, pair := range []struct {
+		name            string
+		cert, key, peer []byte
+	}{{hostDirName, hostCert, hostKey, clientCert}, {clientDirName, clientCert, clientKey, hostCert}} {
+		folder := filepath.Join(dir, pair.name)
+		if err := os.Mkdir(folder, 0700); err != nil {
+			return err
+		}
+		for name, data := range map[string][]byte{"cert.pem": pair.cert, "key.pem": pair.key, "peer.pem": pair.peer} {
+			if err := os.WriteFile(filepath.Join(folder, name), data, 0600); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 type testLink struct {
 	net.Conn

@@ -16,8 +16,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -31,6 +33,11 @@ const (
 	pfHelperSocket           = "/var/run/smooth-pf.sock"
 	pfHelperLabel            = "local.smooth.pf"
 	pfHelperPlist            = "/Library/LaunchDaemons/local.smooth.pf.plist"
+)
+
+const (
+	pfOpLookup      byte = 1
+	pfOpAddLoopback byte = 2
 )
 
 // Darwin XNU <net/pfvar.h> ABI constants for DIOCNATLOOK.
@@ -56,15 +63,29 @@ type pfiocNatlook struct {
 	direction    uint8
 }
 
+func isValidPeerLoopback(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 127 && v4[1] == 0 && v4[2] == 0 && v4[3] >= 2 && v4[3] <= 254
+}
+
 func pfAnchorRules(loopbackIP string, listenPort int) string {
-	return fmt.Sprintf(
-		"no rdr on lo0 inet proto tcp from any to %s port %d\n"+
-			"rdr pass on lo0 inet proto tcp from any to %s -> %s port %d\n"+
-			"pass out route-to (lo0 127.0.0.1) inet proto tcp from any to %s port != %d keep state\n",
-		loopbackIP, listenPort,
-		loopbackIP, loopbackIP, listenPort,
-		loopbackIP, listenPort,
-	)
+	return pfAnchorRulesMulti(loopbackIP, []string{loopbackIP}, listenPort)
+}
+
+func pfAnchorRulesMulti(listenIP string, targetIPs []string, listenPort int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "no rdr on lo0 inet proto tcp from any to %s port %d\n", listenIP, listenPort)
+	for _, ip := range targetIPs {
+		fmt.Fprintf(&b, "rdr pass on lo0 inet proto tcp from any to %s -> %s port %d\n", ip, listenIP, listenPort)
+	}
+	for _, ip := range targetIPs {
+		if ip == listenIP {
+			fmt.Fprintf(&b, "pass out route-to (lo0 127.0.0.1) inet proto tcp from any to %s port != %d keep state\n", ip, listenPort)
+		} else {
+			fmt.Fprintf(&b, "pass out route-to (lo0 127.0.0.1) inet proto tcp from any to %s keep state\n", ip)
+		}
+	}
+	return b.String()
 }
 
 func ensureLoopbackAlias(ctx context.Context, ip string) error {
@@ -79,21 +100,34 @@ func removeLoopbackAlias(ctx context.Context, ip string) {
 	_ = exec.CommandContext(ctx, "/sbin/ifconfig", "lo0", "-alias", ip).Run()
 }
 
-func enablePFAnchor(ctx context.Context, loopbackIP string, listenPort int) (string, error) {
-	// Enable PF with a reference token so disabling won't turn off PF for other services.
+func loadPFAnchorRules(ctx context.Context, listenIP string, targetIPs []string, listenPort int) error {
+	cmd := exec.CommandContext(ctx, "/sbin/pfctl", "-a", pfAnchorName, "-f", "-")
+	cmd.Stdin = bytes.NewBufferString(pfAnchorRulesMulti(listenIP, targetIPs, listenPort))
+	if ruleOut, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("pfctl load anchor %s: %w: %s", pfAnchorName, err, strings.TrimSpace(string(ruleOut)))
+	}
+	return nil
+}
+
+func pfAnchorLoaded(ctx context.Context) bool {
+	out, err := exec.CommandContext(ctx, "/sbin/pfctl", "-a", pfAnchorName, "-s", "nat").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(out), "rdr pass on lo0")
+}
+
+func enablePFAnchor(ctx context.Context, listenIP string, targetIPs []string, listenPort int) (string, error) {
 	out, err := exec.CommandContext(ctx, "/sbin/pfctl", "-E").CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("pfctl -E: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	token := parsePFToken(string(out))
-
-	cmd := exec.CommandContext(ctx, "/sbin/pfctl", "-a", pfAnchorName, "-f", "-")
-	cmd.Stdin = bytes.NewBufferString(pfAnchorRules(loopbackIP, listenPort))
-	if ruleOut, err := cmd.CombinedOutput(); err != nil {
+	if err := loadPFAnchorRules(ctx, listenIP, targetIPs, listenPort); err != nil {
 		if token != "" {
 			_ = exec.Command("/sbin/pfctl", "-X", token).Run()
 		}
-		return "", fmt.Errorf("pfctl load anchor %s: %w: %s", pfAnchorName, err, strings.TrimSpace(string(ruleOut)))
+		return "", err
 	}
 	return token, nil
 }
@@ -117,11 +151,11 @@ func parsePFToken(output string) string {
 	return ""
 }
 
-func lookupOriginalPortFD(pfFD int, srcIP net.IP, srcPort uint16, dstIP net.IP, dstPort uint16) (uint16, error) {
+func lookupOriginalDestFD(pfFD int, srcIP net.IP, srcPort uint16, dstIP net.IP, dstPort uint16) (net.IP, uint16, error) {
 	s4 := srcIP.To4()
 	d4 := dstIP.To4()
 	if s4 == nil || d4 == nil {
-		return 0, errors.New("only IPv4 NAT lookup is supported")
+		return nil, 0, errors.New("only IPv4 NAT lookup is supported")
 	}
 	for _, dir := range []uint8{pfOut, pfIn} {
 		var nl pfiocNatlook
@@ -142,22 +176,66 @@ func lookupOriginalPortFD(pfFD int, srcIP net.IP, srcPort uint16, dstIP net.IP, 
 		if errno == 0 {
 			port := binary.BigEndian.Uint16(nl.rdxport[:2])
 			if port != 0 {
-				return port, nil
+				origIP := net.IPv4(nl.rdaddr[0], nl.rdaddr[1], nl.rdaddr[2], nl.rdaddr[3]).To4()
+				return origIP, port, nil
 			}
 		}
 	}
-	return 0, errors.New("pf NAT state not found")
+	return nil, 0, errors.New("pf NAT state not found")
 }
 
-// runPFHelper is an internal root daemon (LaunchDaemon) that configures lo0 alias +
-// pf redirect anchor and serves DIOCNATLOOK queries over a restricted Unix socket.
+type pfHelperState struct {
+	mu         sync.Mutex
+	listenIP   string
+	listenPort int
+	targetIPs  []string
+	pfFD       int
+}
+
+func (s *pfHelperState) addLoopback(ctx context.Context, ip string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(s.targetIPs, ip) {
+		if err := ensureLoopbackAlias(ctx, ip); err != nil {
+			return err
+		}
+		s.targetIPs = append(s.targetIPs, ip)
+		if err := loadPFAnchorRules(ctx, s.listenIP, s.targetIPs, s.listenPort); err != nil {
+			return err
+		}
+		log.Printf("pf-helper added loopback %s -> %s:%d", ip, s.listenIP, s.listenPort)
+	}
+	return nil
+}
+
+func (s *pfHelperState) healIfNeeded(ctx context.Context) {
+	s.mu.Lock()
+	ips := append([]string(nil), s.targetIPs...)
+	listenIP, listenPort := s.listenIP, s.listenPort
+	s.mu.Unlock()
+
+	if pfAnchorLoaded(ctx) {
+		return
+	}
+	for _, ip := range ips {
+		_ = ensureLoopbackAlias(ctx, ip)
+	}
+	if err := loadPFAnchorRules(ctx, listenIP, ips, listenPort); err != nil {
+		log.Printf("pf-helper self-heal failed: %v", err)
+		return
+	}
+	log.Printf("pf-helper self-healed anchor %s for %v", pfAnchorName, ips)
+}
+
+// runPFHelper is an internal root daemon (LaunchDaemon) that configures lo0 aliases +
+// pf redirect anchor, self-heals on network events, and serves DIOCNATLOOK over a restricted Unix socket.
 func runPFHelper(ctx context.Context, args []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("pf helper requires root privileges")
 	}
 	flags := flag.NewFlagSet("pf-helper", flag.ContinueOnError)
 	gid := flags.Int("gid", 0, "group ID allowed to access the helper socket")
-	loopbackIP := flags.String("ip", transparentLoopbackIP, "loopback alias IP")
+	loopbackIP := flags.String("ip", transparentLoopbackIP, "primary loopback alias IP")
 	listenPort := flags.Int("port", transparentListenPortNum, "transparent proxy listen port")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -166,7 +244,7 @@ func runPFHelper(ctx context.Context, args []string) error {
 	if err := ensureLoopbackAlias(ctx, *loopbackIP); err != nil {
 		return err
 	}
-	token, err := enablePFAnchor(ctx, *loopbackIP, *listenPort)
+	token, err := enablePFAnchor(ctx, *loopbackIP, []string{*loopbackIP}, *listenPort)
 	if err != nil {
 		return err
 	}
@@ -177,7 +255,28 @@ func runPFHelper(ctx context.Context, args []string) error {
 		return fmt.Errorf("open /dev/pf: %w", err)
 	}
 	defer pfFile.Close()
-	pfFD := int(pfFile.Fd())
+
+	state := &pfHelperState{
+		listenIP:   *loopbackIP,
+		listenPort: *listenPort,
+		targetIPs:  []string{*loopbackIP},
+		pfFD:       int(pfFile.Fd()),
+	}
+
+	// Self-heal pf anchor if another firewall/VPN reloads the main ruleset on network changes.
+	changes := startNetworkChanges(ctx)
+	go func() {
+		ch := changes.changed()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ch:
+				ch = changes.changed()
+				state.healIfNeeded(ctx)
+			}
+		}
+	}()
 
 	_ = os.Remove(pfHelperSocket)
 	ln, err := net.Listen("unix", pfHelperSocket)
@@ -208,28 +307,52 @@ func runPFHelper(ctx context.Context, args []string) error {
 			}
 			return err
 		}
-		go handlePFLookupConn(conn, pfFD)
+		go handlePFHelperConn(ctx, conn, state)
 	}
 }
 
-func handlePFLookupConn(conn net.Conn, pfFD int) {
+func handlePFHelperConn(ctx context.Context, conn net.Conn, state *pfHelperState) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Second))
-	var req [12]byte
-	if _, err := io.ReadFull(conn, req[:]); err != nil {
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	var op [1]byte
+	if _, err := io.ReadFull(conn, op[:]); err != nil {
 		return
 	}
-	srcIP := net.IPv4(req[0], req[1], req[2], req[3])
-	srcPort := binary.BigEndian.Uint16(req[4:6])
-	dstIP := net.IPv4(req[6], req[7], req[8], req[9])
-	dstPort := binary.BigEndian.Uint16(req[10:12])
+	switch op[0] {
+	case pfOpLookup:
+		var req [12]byte
+		if _, err := io.ReadFull(conn, req[:]); err != nil {
+			return
+		}
+		srcIP := net.IPv4(req[0], req[1], req[2], req[3])
+		srcPort := binary.BigEndian.Uint16(req[4:6])
+		dstIP := net.IPv4(req[6], req[7], req[8], req[9])
+		dstPort := binary.BigEndian.Uint16(req[10:12])
 
-	origPort, err := lookupOriginalPortFD(pfFD, srcIP, srcPort, dstIP, dstPort)
-	var resp [2]byte
-	if err == nil {
-		binary.BigEndian.PutUint16(resp[:], origPort)
+		origIP, origPort, err := lookupOriginalDestFD(state.pfFD, srcIP, srcPort, dstIP, dstPort)
+		var resp [6]byte
+		if err == nil && origIP != nil {
+			copy(resp[0:4], origIP.To4())
+			binary.BigEndian.PutUint16(resp[4:6], origPort)
+		}
+		_, _ = conn.Write(resp[:])
+	case pfOpAddLoopback:
+		var rawIP [4]byte
+		if _, err := io.ReadFull(conn, rawIP[:]); err != nil {
+			return
+		}
+		ip := net.IPv4(rawIP[0], rawIP[1], rawIP[2], rawIP[3])
+		if !isValidPeerLoopback(ip) {
+			_, _ = conn.Write([]byte{0})
+			return
+		}
+		if err := state.addLoopback(ctx, ip.String()); err != nil {
+			log.Printf("pf-helper add loopback %s failed: %v", ip, err)
+			_, _ = conn.Write([]byte{0})
+			return
+		}
+		_, _ = conn.Write([]byte{1})
 	}
-	_, _ = conn.Write(resp[:])
 }
 
 func pfHelperAvailable() bool {
@@ -241,48 +364,84 @@ func pfHelperAvailable() bool {
 	return true
 }
 
-func lookupOriginalPort(tcpConn *net.TCPConn) (uint16, error) {
+func registerLoopbackIP(ipStr string) error {
+	ip := net.ParseIP(ipStr).To4()
+	if !isValidPeerLoopback(ip) {
+		return fmt.Errorf("invalid peer loopback IP %q", ipStr)
+	}
+	if ipStr == transparentLoopbackIP {
+		return nil
+	}
+	conn, err := net.DialTimeout("unix", pfHelperSocket, 500*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	var req [5]byte
+	req[0] = pfOpAddLoopback
+	copy(req[1:5], ip)
+	if err := writeAll(conn, req[:]); err != nil {
+		return err
+	}
+	var resp [1]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		return err
+	}
+	if resp[0] != 1 {
+		return fmt.Errorf("pf-helper rejected loopback %s", ipStr)
+	}
+	return nil
+}
+
+func lookupOriginalDest(tcpConn *net.TCPConn) (string, uint16, error) {
 	src, ok1 := tcpConn.RemoteAddr().(*net.TCPAddr)
 	dst, ok2 := tcpConn.LocalAddr().(*net.TCPAddr)
 	if !ok1 || !ok2 {
-		return 0, errors.New("not a TCP address")
+		return "", 0, errors.New("not a TCP address")
 	}
 	s4 := src.IP.To4()
 	d4 := dst.IP.To4()
 	if s4 == nil || d4 == nil {
-		return 0, errors.New("non-IPv4 connection")
+		return "", 0, errors.New("non-IPv4 connection")
 	}
 	if os.Geteuid() == 0 {
 		if f, err := os.OpenFile("/dev/pf", os.O_RDONLY, 0); err == nil {
 			defer f.Close()
-			return lookupOriginalPortFD(int(f.Fd()), s4, uint16(src.Port), d4, uint16(dst.Port))
+			origIP, origPort, err := lookupOriginalDestFD(int(f.Fd()), s4, uint16(src.Port), d4, uint16(dst.Port))
+			if err != nil {
+				return "", 0, err
+			}
+			return origIP.String(), origPort, nil
 		}
 	}
 
 	conn, err := net.DialTimeout("unix", pfHelperSocket, 500*time.Millisecond)
 	if err != nil {
-		return 0, fmt.Errorf("connect pf-helper: %w", err)
+		return "", 0, fmt.Errorf("connect pf-helper: %w", err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 
-	var req [12]byte
-	copy(req[0:4], s4)
-	binary.BigEndian.PutUint16(req[4:6], uint16(src.Port))
-	copy(req[6:10], d4)
-	binary.BigEndian.PutUint16(req[10:12], uint16(dst.Port))
+	var req [13]byte
+	req[0] = pfOpLookup
+	copy(req[1:5], s4)
+	binary.BigEndian.PutUint16(req[5:7], uint16(src.Port))
+	copy(req[7:11], d4)
+	binary.BigEndian.PutUint16(req[11:13], uint16(dst.Port))
 	if err := writeAll(conn, req[:]); err != nil {
-		return 0, err
+		return "", 0, err
 	}
-	var resp [2]byte
+	var resp [6]byte
 	if _, err := io.ReadFull(conn, resp[:]); err != nil {
-		return 0, err
+		return "", 0, err
 	}
-	port := binary.BigEndian.Uint16(resp[:])
+	port := binary.BigEndian.Uint16(resp[4:6])
 	if port == 0 {
-		return 0, errors.New("original destination port not found in pf state")
+		return "", 0, errors.New("original destination not found in pf state")
 	}
-	return port, nil
+	origIP := net.IPv4(resp[0], resp[1], resp[2], resp[3]).String()
+	return origIP, port, nil
 }
 
 func pfHelperPlistContents(gid int) []byte {

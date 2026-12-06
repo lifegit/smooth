@@ -168,4 +168,15 @@ func TestPeersJSONMultiFingerprintAndMigration(t *testing.T) {
 	if got := pairedPeerHost(dir, fp2); got != "studio.local" {
 		t.Fatalf("fp2 hostname = %q, want studio.local", got)
 	}
+
+	// Verify deterministic multi-peer loopback allocation.
+	lbs := ensurePeerLoopbacks(dir, []string{fp1, fp2})
+	if lbs[fp1] != "127.0.0.2" || lbs[fp2] != "127.0.0.3" {
+		t.Fatalf("unexpected loopbacks: %+v", lbs)
+	}
+	// Re-running keeps the same assignments.
+	lbs2 := ensurePeerLoopbacks(dir, []string{fp2, fp1})
+	if lbs2[fp1] != "127.0.0.2" || lbs2[fp2] != "127.0.0.3" {
+		t.Fatalf("loopbacks changed on reload: %+v", lbs2)
+	}
 }

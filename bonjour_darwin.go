@@ -104,8 +104,31 @@ static DNSServiceErrorType smoothRegisterLocalA(
     if (err != kDNSServiceErr_NoError) {
         DNSServiceRefDeallocate(*sdRef);
         *sdRef = NULL;
+        return err;
     }
-    return err;
+    // Also register an IPv4-mapped IPv6 AAAA record (::ffff:a.b.c.d) on LocalOnly
+    // so dual-stack resolvers (curl/browsers) do not wait 5s for an mDNS AAAA timeout
+    // when the peer is not on the current LAN.
+    uint8_t mapped6[16];
+    memset(mapped6, 0, sizeof(mapped6));
+    mapped6[10] = 0xff;
+    mapped6[11] = 0xff;
+    memcpy(mapped6 + 12, ipv4Bytes, 4);
+    DNSRecordRef recRef6 = NULL;
+    (void)DNSServiceRegisterRecord(
+        *sdRef, &recRef6,
+        kDNSServiceFlagsShared,
+        kDNSServiceInterfaceIndexLocalOnly,
+        fullname,
+        kDNSServiceType_AAAA,
+        kDNSServiceClass_IN,
+        16,
+        mapped6,
+        ttl,
+        smoothRecordCB,
+        (void *)ctx
+    );
+    return kDNSServiceErr_NoError;
 }
 
 static DNSServiceErrorType smoothBrowse(

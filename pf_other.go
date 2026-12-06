@@ -22,8 +22,12 @@ func pfHelperAvailable() bool {
 	return false
 }
 
-func lookupOriginalPort(_ *net.TCPConn) (uint16, error) {
-	return 0, errors.New("transparent port lookup is only supported on macOS")
+func registerLoopbackIP(_ string) error {
+	return nil
+}
+
+func lookupOriginalDest(_ *net.TCPConn) (string, uint16, error) {
+	return "", 0, errors.New("transparent port lookup is only supported on macOS")
 }
 
 func installPFHelper(_ context.Context, _ int) error {

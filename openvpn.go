@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"io"
-	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -24,6 +23,8 @@ const (
 
 type routeHints struct {
 	openVPN, bridge *linkAddresses
+	credDir         string
+	fingerprint     string
 }
 
 type linkAddresses struct {
@@ -141,7 +142,7 @@ func runningOpenVPNAddresses(parent context.Context) string {
 	return strings.Join(parseLinkAddresses(strings.Join(addresses, ",")), ",")
 }
 
-func watchRouteHints(ctx context.Context, hints routeHints, hostDir string, changes *networkChanges) {
+func watchRouteHints(ctx context.Context, hints routeHints, changes *networkChanges) {
 	networkChanged := changes.changed()
 	for {
 		select {
@@ -154,34 +155,19 @@ func watchRouteHints(ctx context.Context, hints routeHints, hostDir string, chan
 		next := runningOpenVPNAddresses(ctx)
 		if next != hints.openVPN.load() {
 			hints.openVPN.store(next)
-			savePairedOpenVPN(hostDir, next)
 		}
 	}
 }
 
-func savePairedOpenVPN(hostDir, value string) {
-	dir := pairedClientDir(hostDir)
-	if dir == "" || value == "" {
-		return
+func pairedOpenVPN(dir, fingerprint string) string {
+	if fingerprint == "" {
+		fingerprint = resolvePrimaryPeerFP(dir)
 	}
-	fp := resolvePrimaryPeerFP(dir)
-	if fp == "" {
-		return
-	}
-	if err := updatePeerRecord(dir, fp, func(rec *peerRecord) {
-		rec.OpenVPN = value
-	}); err != nil {
-		log.Printf("save OpenVPN addresses: %v", err)
-	}
-}
-
-func pairedOpenVPN(dir string) string {
-	fp := resolvePrimaryPeerFP(dir)
-	if fp == "" {
+	if fingerprint == "" {
 		return ""
 	}
-	migrateLegacyPeerFiles(dir, fp)
-	rec, ok := getPeerRecord(dir, fp)
+	migrateLegacyPeerFiles(dir, fingerprint)
+	rec, ok := getPeerRecord(dir, fingerprint)
 	if !ok {
 		return ""
 	}

@@ -97,26 +97,21 @@ stateDiagram-v2
 - **零第三方依赖**：不引入 `utun` 用户态 TCP/IP 协议栈，继续保持 `go.mod` 零外部依赖。
 - **不污染局域网、不与代理 TUN 冲突**：回环地址 `127.0.0.2` 位于 `127.0.0.0/8`，不被 Clash/Surge TUN 或 Tailscale 劫持。
 
-### 6.2 `lo0` LocalOnly 接管原理
+### 6.2 `lo0` LocalOnly 接管原理（含 AAAA 0ms 加速）
 macOS `mDNSResponder` 在返回多接口 `.local` 解析结果时，按底层接口索引（Interface Index）从小到大排序。本机回环接口 `lo0` 索引为 **IF 1**（全系统最小，永远排在 `en0` / `bridge0` / `en1` 之前）：
-- `startLocalAlias()`（`bonjour_darwin.go`）通过 `DNSServiceCreateConnection` + `DNSServiceRegisterRecord` 注册一条 `A` 记录 `<peer>.local -> 127.0.0.2`，携带 `kDNSServiceInterfaceIndexLocalOnly` 与 `kDNSServiceFlagsShared` 标志：
+- `startLocalAlias()`（`bonjour_darwin.go`）通过 `DNSServiceCreateConnection` + `DNSServiceRegisterRecord` 在 `kDNSServiceInterfaceIndexLocalOnly` + `kDNSServiceFlagsShared` 上**同时注册** `A`（`127.0.0.x`）与 IPv4-mapped IPv6 `AAAA`（`::ffff:127.0.0.x`）：
   - 仅在本机生效，不向任何物理网卡发送组播包，不会导致局域网内对端设备触发 mDNS 冲突改名；
-  - 进程退出或崩溃时 `mDNSResponder` 自动回收该连接对应的记录，1 秒内回退为局域网直连。
+  - 即使出门跨网（对端不在当前局域网），双栈客户端（浏览器/`curl`）也能在 **<5ms** 内完成解析，彻底消除 5 秒 AAAA 组播超时；
+  - 进程退出或崩溃时 `mDNSResponder` 自动回收记录，1 秒内回退为局域网直连。
+- 多对端支持：按 `peer.pem` 中的证书指纹自动分配稳定的回环地址（`127.0.0.2`、`127.0.0.3`...）并持久化到 `peers.json`，各对端独立发现与选路。
+- `lan` 内优先有线：通过 `networksetup -listallhardwareports` 识别 Wi-Fi 设备名，同属 `lan` 的候选优先拨号有线以太网，有线不可达再尝试 Wi-Fi。
 - 接管域名规则：默认接管对端系统本地域名（`peers.json[<fingerprint>].hostname`，并随 Bonjour 发现新 `hosttarget` 自动热更新）；如需无 `.local` 的自定义短名（如浏览器直接访问 `http://mini:5174`），在 `/etc/hosts` 中添加 `127.0.0.2 mini` 即可。
 
-### 6.3 权限分离的 `pf + DIOCNATLOOK` 全端口透明转发
+### 6.3 权限分离的 `pf + DIOCNATLOOK` 全端口透明转发与锚点自愈
 为了既能拦截特权端口（如 `:22`）又不破坏 macOS 15+ 对 `Smooth.app`（普通用户）的 Local Network Privacy 权限，采用「极薄 root Helper + 普通用户代理」分离架构（`pf_darwin.go`）：
 1. **root LaunchDaemon（`local.smooth.pf`）**：运行 `/usr/local/bin/smooth --pf-helper -gid <user_gid>`：
-   - 绑定回环别名 `ifconfig lo0 alias 127.0.0.2 up`；
-   - 通过 `pfctl -E` 引用计数式启用 PF，在 macOS 默认 `/etc/pf.conf` 已预留的子锚点 `com.apple/smooth` 中加载规则（**零修改 `/etc/pf.conf`**）：
-     ```pf
-     no rdr on lo0 inet proto tcp from any to 127.0.0.2 port 42180
-     rdr pass on lo0 inet proto tcp from any to 127.0.0.2 -> 127.0.0.2 port 42180
-     pass out route-to (lo0 127.0.0.1) inet proto tcp from any to 127.0.0.2 port != 42180 keep state
-     ```
-   - 打开 `/dev/pf` 并监听受限 Unix socket `/var/run/smooth-pf.sock`（`0660 root:<user_gid>`），仅提供 `ioctl(DIOCNATLOOK)` 原目标端口查询；退出或 `smooth install disable` 时释放 PF token、清空锚点并移除 `127.0.0.2`。
-2. **普通用户 `Smooth.app`**：监听 `127.0.0.2:42180`，收到任意 TCP 连接后向 `/var/run/smooth-pf.sock` 查询原始目标端口，再通过动态端口隧道转发到对端本机对应端口。
-3. **跨平台与回退策略**：
-   - macOS 未运行 `smooth install`（无 `pf-helper`）时，自动回退监听 `127.0.0.1:2222 / 2223`；
-   - Android (`CGO_ENABLED=0`) 继续使用 `127.0.0.1:2222 / 2223`；
-   - 移除了旧的 `proxy-ssh` 子命令，CLI 收口为 `pair`、`run`、`install`、`status`。
+   - 绑定回环别名 `ifconfig lo0 alias 127.0.0.2 up`（并支持客户端按需动态注册 `127.0.0.3..254`）；
+   - 通过 `pfctl -E` 引用计数式启用 PF，在 macOS 默认 `/etc/pf.conf` 已预留的子锚点 `com.apple/smooth` 中加载规则（**零修改 `/etc/pf.conf`**）；
+   - 监听 `AF_ROUTE` 网卡/路由事件：若系统或其他防火墙/VPN 冲掉 `com.apple/smooth` 锚点，自动重绑回环并自愈加载；
+   - 打开 `/dev/pf` 并监听受限 Unix socket `/var/run/smooth-pf.sock`（`0660 root:<user_gid>`），通过 `ioctl(DIOCNATLOOK)` 同时返回原始目标 IP（区分多对端）与原始目标端口。
+2. **普通用户 `Smooth.app`**：监听单一入口 `127.0.0.2:42180`，根据 `DIOCNATLOOK` 返回的 `(origIP, origPort)` 路由到对应对端的 mTLS 隧道与无感热迁移会话。

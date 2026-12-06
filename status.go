@@ -111,13 +111,13 @@ type aliasStatus struct {
 }
 
 func startAliasStatus(dir, hostname, loopback, mode string) *aliasStatus {
-	if dir == "" || hostname == "" {
+	if dir == "" || hostname == "" || loopback == "" {
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil
 	}
-	file := filepath.Join(dir, "alias.json")
+	file := filepath.Join(dir, "alias-"+loopback+".json")
 	data, err := json.Marshal(aliasSnapshot{PID: os.Getpid(), Hostname: hostname, Loopback: loopback, Mode: mode})
 	if err != nil {
 		return nil
@@ -134,26 +134,44 @@ func (s *aliasStatus) close() {
 	}
 }
 
-func readAliasSnapshot(dir string) (aliasSnapshot, bool) {
-	file := filepath.Join(dir, "alias.json")
-	f, err := os.Open(file)
+func readAliasSnapshots(dir string) []aliasSnapshot {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return aliasSnapshot{}, false
+		return nil
 	}
-	defer f.Close()
-	var snap aliasSnapshot
-	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&snap); err != nil {
-		return aliasSnapshot{}, false
+	var snaps []aliasSnapshot
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if name != "alias.json" && !strings.HasPrefix(name, "alias-") {
+			continue
+		}
+		file := filepath.Join(dir, name)
+		f, err := os.Open(file)
+		if err != nil {
+			continue
+		}
+		var snap aliasSnapshot
+		decErr := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&snap)
+		f.Close()
+		if decErr != nil {
+			continue
+		}
+		if !processAlive(snap.PID) {
+			_ = os.Remove(file)
+			continue
+		}
+		if snap.Hostname != "" && snap.Loopback != "" {
+			snaps = append(snaps, snap)
+		}
 	}
-	if !processAlive(snap.PID) {
-		_ = os.Remove(file)
-		return aliasSnapshot{}, false
-	}
-	return snap, snap.Hostname != "" && snap.Loopback != ""
+	return snaps
 }
 
 func printSessionStatus(out io.Writer, dir string) error {
-	if snap, ok := readAliasSnapshot(dir); ok {
+	for _, snap := range readAliasSnapshots(dir) {
 		mode := snap.Mode
 		if mode == "" {
 			mode = "transparent"
@@ -169,10 +187,11 @@ func printSessionStatus(out io.Writer, dir string) error {
 	var rows []sessionSnapshot
 	hostCount := 0
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == "alias.json" {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".json") || name == "alias.json" || strings.HasPrefix(name, "alias-") {
 			continue
 		}
-		if row, ok := readSessionSnapshot(filepath.Join(dir, entry.Name())); ok {
+		if row, ok := readSessionSnapshot(filepath.Join(dir, name)); ok {
 			rows = append(rows, row)
 			if row.Role == hostRole {
 				hostCount++

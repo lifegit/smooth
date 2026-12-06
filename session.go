@@ -239,7 +239,16 @@ func (s *wireSession) applyFrame(conn net.Conn, f frame, ack uint64, client bool
 	if f.kind == routeAdvertisement {
 		openVPN, bridge, _ := strings.Cut(string(f.body), "\n")
 		if hints.openVPN != nil {
-			hints.openVPN.store(strings.Join(parseLinkAddresses(openVPN), ","))
+			normalized := strings.Join(parseLinkAddresses(openVPN), ",")
+			prev := hints.openVPN.load()
+			hints.openVPN.store(normalized)
+			if normalized != "" && normalized != prev && hints.credDir != "" && hints.fingerprint != "" {
+				go func(dir, fp, val string) {
+					_ = updatePeerRecord(dir, fp, func(rec *peerRecord) {
+						rec.OpenVPN = val
+					})
+				}(hints.credDir, hints.fingerprint, normalized)
+			}
 		}
 		if hints.bridge != nil {
 			hints.bridge.store(strings.Join(parseLinkAddresses(bridge), ","))

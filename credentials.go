@@ -64,42 +64,33 @@ func makeIdentity(role string, serial int64, usages ...x509.ExtKeyUsage) ([]byte
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: secret}), nil
 }
 
-func initCredentials(dir string) (err error) {
-	hostCert, hostKey, err := makeIdentity("host", 1, x509.ExtKeyUsageServerAuth)
+func peerFingerprints(dir string) ([]string, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "peer.pem"))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	clientCert, clientKey, err := makeIdentity("client", 2, x509.ExtKeyUsageClientAuth)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	var created []string
-	defer func() {
-		if err != nil {
-			for _, folder := range created {
-				os.RemoveAll(folder)
-			}
+	var fps []string
+	seen := make(map[string]bool)
+	rest := raw
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
 		}
-	}()
-	for _, pair := range []struct {
-		name            string
-		cert, key, peer []byte
-	}{{hostDirName, hostCert, hostKey, clientCert}, {clientDirName, clientCert, clientKey, hostCert}} {
-		folder := filepath.Join(dir, pair.name)
-		if err := os.Mkdir(folder, 0700); err != nil {
-			return err
+		if block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
+			continue
 		}
-		created = append(created, folder)
-		for name, data := range map[string][]byte{"cert.pem": pair.cert, "key.pem": pair.key, "peer.pem": pair.peer} {
-			if err := os.WriteFile(filepath.Join(folder, name), data, 0600); err != nil {
-				return err
-			}
+		fp := certFingerprintDER(block.Bytes)
+		if fp != "" && !seen[fp] {
+			seen[fp] = true
+			fps = append(fps, fp)
 		}
 	}
-	return nil
+	if len(fps) == 0 {
+		return nil, errors.New("no valid certificates in peer.pem")
+	}
+	return fps, nil
 }
 
 func tlsConfig(dir string, host bool) (*tls.Config, error) {

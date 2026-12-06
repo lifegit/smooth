@@ -346,6 +346,27 @@ func (r routeConfig) updateAWDLState(rank int) {
 	}
 }
 
+// splitLANCandidates partitions LAN paths into wired (Ethernet) first, then Wi-Fi,
+// so wired Ethernet is always tried before Wi-Fi when both are connected.
+func splitLANCandidates(candidates []path) [][]path {
+	wifi := wifiInterfaceName()
+	if wifi == "" || len(candidates) <= 1 {
+		return [][]path{candidates}
+	}
+	var wired, wireless []path
+	for _, c := range candidates {
+		if c.link.name == wifi {
+			wireless = append(wireless, c)
+		} else {
+			wired = append(wired, c)
+		}
+	}
+	if len(wired) == 0 || len(wireless) == 0 {
+		return [][]path{candidates}
+	}
+	return [][]path{wired, wireless}
+}
+
 func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit int) (*tls.Conn, path, int, error) {
 	var lastErr error
 	for rank, kind := range r.priority[:limit] {
@@ -359,29 +380,35 @@ func (r routeConfig) establish(ctx context.Context, req *attachRequest, limit in
 		if len(candidates) == 0 {
 			continue
 		}
-		if r.traceDiscovery {
-			for _, candidate := range candidates {
-				log.Printf("probe %s: TCP/TLS to %s", kind, candidate.address)
-			}
+		batches := [][]path{candidates}
+		if kind == "lan" {
+			batches = splitLANCandidates(candidates)
 		}
-		conn, chosen, err := choosePath(ctx, candidates, r.tls)
-		if err == nil {
-			req.generation++
-			err = attachRemote(ctx, conn, *req, chosen.kind)
+		for _, batch := range batches {
+			if r.traceDiscovery {
+				for _, candidate := range batch {
+					log.Printf("probe %s: TCP/TLS to %s", kind, candidate.address)
+				}
+			}
+			conn, chosen, err := choosePath(ctx, batch, r.tls)
 			if err == nil {
-				saveLastRoute(r.lastRouteDir, r.fingerprint, chosen)
-				r.updateAWDLState(rank)
-				return conn, chosen, rank, nil
+				req.generation++
+				err = attachRemote(ctx, conn, *req, chosen.kind)
+				if err == nil {
+					saveLastRoute(r.lastRouteDir, r.fingerprint, chosen)
+					r.updateAWDLState(rank)
+					return conn, chosen, rank, nil
+				}
+				closeLink(conn)
+				if errors.Is(err, errSessionMissing) {
+					return nil, path{}, 0, err
+				}
 			}
-			closeLink(conn)
-			if errors.Is(err, errSessionMissing) {
-				return nil, path{}, 0, err
+			if r.traceDiscovery {
+				log.Printf("probe %s failed: %v", kind, err)
 			}
+			lastErr = fmt.Errorf("%s: %w", kind, err)
 		}
-		if r.traceDiscovery {
-			log.Printf("probe %s failed: %v", kind, err)
-		}
-		lastErr = fmt.Errorf("%s: %w", kind, err)
 	}
 	if lastErr != nil {
 		return nil, path{}, 0, fmt.Errorf("no reachable path: %w", lastErr)

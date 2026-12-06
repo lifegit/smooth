@@ -13,10 +13,15 @@ import (
 )
 
 func TestPFAnchorRulesSyntax(t *testing.T) {
-	cmd := exec.Command("/sbin/pfctl", "-nvf", "-")
-	cmd.Stdin = bytes.NewBufferString(pfAnchorRules(transparentLoopbackIP, transparentListenPortNum))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("pfctl syntax check failed: %v\n%s", err, out)
+	for _, ips := range [][]string{
+		{transparentLoopbackIP},
+		{transparentLoopbackIP, "127.0.0.3", "127.0.0.4"},
+	} {
+		cmd := exec.Command("/sbin/pfctl", "-nvf", "-")
+		cmd.Stdin = bytes.NewBufferString(pfAnchorRulesMulti(transparentLoopbackIP, ips, transparentListenPortNum))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("pfctl syntax check failed for %v: %v\n%s", ips, err, out)
+		}
 	}
 }
 
