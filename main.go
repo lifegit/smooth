@@ -415,7 +415,7 @@ func run(ctx context.Context, args []string) error {
 		caches = append(caches, cache)
 
 		rc := &routeConfig{
-			tls: clientTLS, port: *port, lan: *lan, remote: remote, priority: priority,
+			tls: pinPeerFingerprint(clientTLS, fp), port: *port, lan: *lan, remote: remote, priority: priority,
 			statusDir: statusDir, lastRouteDir: *dir, fingerprint: fp, discovery: cache,
 			hints: hints, network: sharedNetChanges, traceDiscovery: traceDiscovery,
 		}

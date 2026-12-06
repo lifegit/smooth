@@ -155,6 +155,23 @@ func tlsConfig(dir string, host bool) (*tls.Config, error) {
 	return config, nil
 }
 
+// pinPeerFingerprint clones a client TLS config and enforces that the peer
+// presents the exact certificate matching expectedFP, preventing cross-peer
+// misrouting when multiple peers are trusted in peer.pem.
+func pinPeerFingerprint(base *tls.Config, expectedFP string) *tls.Config {
+	cfg := base.Clone()
+	if expectedFP == "" {
+		return cfg
+	}
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 || certFingerprintDER(rawCerts[0]) != expectedFP {
+			return fmt.Errorf("peer certificate fingerprint mismatch (expected %s)", expectedFP)
+		}
+		return nil
+	}
+	return cfg
+}
+
 // ensureIdentity loads an existing cert.pem/key.pem pair in dir, or generates
 // a new bidirectional peer identity (ServerAuth + ClientAuth) locally so
 // private keys never need to be copied across machines and either side can

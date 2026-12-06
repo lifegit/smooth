@@ -262,6 +262,14 @@ func runPFHelper(ctx context.Context, args []string) error {
 		targetIPs:  []string{*loopbackIP},
 		pfFD:       int(pfFile.Fd()),
 	}
+	defer func() {
+		state.mu.Lock()
+		ips := append([]string(nil), state.targetIPs...)
+		state.mu.Unlock()
+		for _, ip := range ips {
+			removeLoopbackAlias(context.Background(), ip)
+		}
+	}()
 
 	// Self-heal pf anchor if another firewall/VPN reloads the main ruleset on network changes.
 	changes := startNetworkChanges(ctx)

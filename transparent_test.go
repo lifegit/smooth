@@ -180,3 +180,35 @@ func TestPeersJSONMultiFingerprintAndMigration(t *testing.T) {
 		t.Fatalf("loopbacks changed on reload: %+v", lbs2)
 	}
 }
+
+func TestPinPeerFingerprintRejectsMismatch(t *testing.T) {
+	dir := t.TempDir()
+	if err := initCredentials(dir); err != nil {
+		t.Fatal(err)
+	}
+	clientTLS, err := tlsConfig(filepath.Join(dir, clientDirName), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, err := hostFingerprint(filepath.Join(dir, hostDirName), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPEM, err := os.ReadFile(filepath.Join(dir, hostDirName, "cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := parseCertDER(rawPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pinnedOK := pinPeerFingerprint(clientTLS, fp)
+	if err := pinnedOK.VerifyPeerCertificate([][]byte{der}, nil); err != nil {
+		t.Fatalf("expected matching fingerprint to pass, got %v", err)
+	}
+	pinnedBad := pinPeerFingerprint(clientTLS, "0000000000000000")
+	if err := pinnedBad.VerifyPeerCertificate([][]byte{der}, nil); err == nil {
+		t.Fatal("expected mismatched fingerprint to be rejected")
+	}
+}
