@@ -212,3 +212,14 @@ func TestPinPeerFingerprintRejectsMismatch(t *testing.T) {
 		t.Fatal("expected mismatched fingerprint to be rejected")
 	}
 }
+
+func TestLogLevelParsing(t *testing.T) {
+	for _, valid := range []string{"debug", "info", "warn", "warning", "error", ""} {
+		if _, err := parseLogLevel(valid); err != nil {
+			t.Fatalf("parseLogLevel(%q) unexpected error: %v", valid, err)
+		}
+	}
+	if _, err := parseLogLevel("invalid"); err == nil {
+		t.Fatal("expected invalid log level to fail")
+	}
+}

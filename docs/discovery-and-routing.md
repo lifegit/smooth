@@ -113,5 +113,6 @@ macOS `mDNSResponder` 在返回多接口 `.local` 解析结果时，按底层接
    - 绑定回环别名 `ifconfig lo0 alias 127.0.0.2 up`（并支持客户端按需动态注册 `127.0.0.3..254`）；
    - 通过 `pfctl -E` 引用计数式启用 PF，在 macOS 默认 `/etc/pf.conf` 已预留的子锚点 `com.apple/smooth` 中加载规则（**零修改 `/etc/pf.conf`**）；
    - 监听 `AF_ROUTE` 网卡/路由事件：若系统或其他防火墙/VPN 冲掉 `com.apple/smooth` 锚点，自动重绑回环并自愈加载；
-   - 打开 `/dev/pf` 并监听受限 Unix socket `/var/run/smooth-pf.sock`（`0660 root:<user_gid>`），通过 `ioctl(DIOCNATLOOK)` 同时返回原始目标 IP（区分多对端）与原始目标端口。
-2. **普通用户 `Smooth.app`**：监听单一入口 `127.0.0.2:42180`，根据 `DIOCNATLOOK` 返回的 `(origIP, origPort)` 路由到对应对端的 mTLS 隧道与无感热迁移会话。
+   - 打开 `/dev/pf` 并监听受限 Unix socket `/var/run/smooth-pf.sock`（`0660 root:<user_gid>`），通过 `ioctl(DIOCNATLOOK)` 同时返回原始目标 IP（区分多对端）与原始目标端口；退出或卸载时释放 PF token、清空锚点并全量移除所有动态绑定的 `127.0.0.x` 回环别名。
+2. **普通用户 `Smooth.app`**：监听单一入口 `127.0.0.2:42180`，启动时若 `pf-helper` 暂未就绪会优雅等待最多 3 秒（防开机时序竞态），再根据 `DIOCNATLOOK` 返回的 `(origIP, origPort)` 路由到对应对端的 mTLS 隧道与无感热迁移会话。
+3. **自启可靠性**：`local.smooth.host`、`local.smooth.client`、`local.smooth.pf` 均配置 `KeepAlive` + `ThrottleInterval = 3s`，异常退出自动拉起。

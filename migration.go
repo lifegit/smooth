@@ -130,7 +130,7 @@ func (h *hostSessions) findOrCreate(req attachRequest) (*hostSession, byte) {
 	}
 	local, err := dialBackend(req.targetPort)
 	if err != nil {
-		log.Printf(":%d backend: %v", req.targetPort, err)
+		logWarn(":%d backend: %v", req.targetPort, err)
 		return nil, sessionRejected
 	}
 	s := &hostSession{
@@ -439,7 +439,11 @@ func (r routeConfig) serve(ctx context.Context, app application, targetPort uint
 			return s.ctx.Err()
 		}
 		status.update("connected", chosen)
-		log.Printf(":%d via %s %s", targetPort, chosen.kind, chosen.address)
+		if req.generation == 1 {
+			logDebug(":%d connected via %s %s", targetPort, chosen.kind, chosen.address)
+		} else {
+			logInfo(":%d migrated to %s %s", targetPort, chosen.kind, chosen.address)
+		}
 		done := make(chan error, 1)
 		go func(link *tls.Conn) {
 			err := s.runLink(link, true, r.hints)

@@ -231,7 +231,7 @@ func (c autostartConfig) plistContents() []byte {
 	if c.role == clientRole {
 		tag("-request-local-network")
 	}
-	b.WriteString("</array>\n<key>RunAtLoad</key><true/>\n<key>EnvironmentVariables</key><dict>\n")
+	b.WriteString("</array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>3</integer>\n<key>EnvironmentVariables</key><dict>\n")
 	value("HOME", c.home)
 	value("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
 	b.WriteString("</dict>\n")
@@ -325,6 +325,7 @@ func (c autostartConfig) enable(ctx context.Context, source, signingIdentity str
 			}
 		}
 	}
+	rotateLogIfLarge(c.log)
 	srcAbs, _ := filepath.Abs(source)
 	dstAbs, _ := filepath.Abs(c.credentials)
 	if srcAbs != dstAbs {

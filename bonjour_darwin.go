@@ -274,11 +274,11 @@ type bonjourRegisterState struct {
 //export goBonjourRegisterCB
 func goBonjourRegisterCB(errCode C.DNSServiceErrorType, name *C.char, ctx C.uintptr_t) {
 	if errCode != C.kDNSServiceErr_NoError {
-		log.Printf("bonjour: register failed (error %d)", int(errCode))
+		logWarn("bonjour: register failed (error %d)", int(errCode))
 		return
 	}
 	if name != nil {
-		log.Printf("bonjour: advertising %s (%s)", C.GoString(name), bonjourServiceType)
+		logInfo("bonjour: advertising %s (%s)", C.GoString(name), bonjourServiceType)
 	}
 }
 
@@ -291,10 +291,10 @@ type bonjourLocalAliasState struct {
 func goBonjourRecordCB(errCode C.DNSServiceErrorType, ctx C.uintptr_t) {
 	state := cgo.Handle(ctx).Value().(*bonjourLocalAliasState)
 	if errCode != C.kDNSServiceErr_NoError {
-		log.Printf("bonjour: local alias %s -> %s failed (error %d)", state.hostname, state.ip, int(errCode))
+		logWarn("bonjour: local alias %s -> %s failed (error %d)", state.hostname, state.ip, int(errCode))
 		return
 	}
-	log.Printf("bonjour: local alias active %s -> %s (LocalOnly)", state.hostname, state.ip)
+	logInfo("bonjour: local alias active %s -> %s (LocalOnly)", state.hostname, state.ip)
 }
 
 func startLocalAlias(ctx context.Context, hostname, ipStr string) (func(), bool) {

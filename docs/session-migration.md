@@ -49,12 +49,17 @@
 
 ---
 
-## 5. 多平台构建策略
+## 5. 日志分级与构建策略
 
-项目保持 **零第三方 Go 依赖**（`go.mod` 无任何 `require`），按平台能力做编译期裁剪：
+### 5.1 分级日志与轮转（`logger.go`）
+- 支持 4 个等级：`debug` < `info`（默认）< `warn` < `error`，通过 `-log-level` 或环境变量 `SMOOTH_LOG_LEVEL` 控制（`-trace-discovery` 会自动切到 `debug`）。
+- 默认 `info` 仅记录服务启停、`.local` 接管变更、**链路热迁移**、告警与错误；普通短连接建立明细归入 `debug`，避免开发期高频 HTTP 请求刷屏。
+- 每次 `install` 启用服务时，若日志文件超过 5MB 自动轮转为 `*.log.old`。
+
+### 5.2 构建策略
+项目保持 **零第三方 Go 依赖**（`go.mod` 无任何 `require`），当前面向 macOS 双架构构建：
 
 | 目标平台 | 构建命令 | 启用能力 |
 | --- | --- | --- |
-| Apple Silicon Mac | `CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -o smooth-apple .` | 原生 Bonjour (`<dns_sd.h>`)、LocalOnly `.local` 接管、`pf + DIOCNATLOOK` 全端口透明转发、按需 AWDL、IPv6 Link-Local、动态雷电网桥、`IP_BOUND_IF`/`IPV6_BOUND_IF`、UDP 广播、`pair` |
+| Apple Silicon Mac | `CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -o ~/smooth/smooth-apple .` | 原生 Bonjour (`<dns_sd.h>`)、LocalOnly `.local`（A+AAAA 0ms 加速）、`pf + DIOCNATLOOK` 多对端自愈全端口透明转发、按需 AWDL、IPv6 Link-Local、动态雷电网桥与有线优先、`IP_BOUND_IF`/`IPV6_BOUND_IF`、UDP 广播、`pair` |
 | Intel Mac | `CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -o smooth-intel .` | 同上（在 Apple Silicon Mac 上装有 Xcode CLT 即可直接交叉编译） |
-| Android (Termux) | `CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -o smooth-android-arm64 .` | 零 CGO 纯 Go、本地 `127.0.0.1:2222/2223` 监听、UDP 广播（`mini-connector/2`）、Tailscale / OpenVPN、`pair` |

@@ -225,6 +225,7 @@ func run(ctx context.Context, args []string) error {
 	defaultDir := defaultSmoothDir()
 	dir := flags.String("dir", defaultDir, "credential directory")
 	port := flags.String("port", gatewayPort, "peer gateway TCP port")
+	logLevelFlag := flags.String("log-level", "", "log level: debug, info, warn, error (default info)")
 	var vpn, tailscale, lan, order *string
 	var traceDiscovery, requestLocalNetwork, hostOnly, clientOnly bool
 	flags.BoolVar(&hostOnly, "host-only", false, "only accept inbound connections (for boot-time daemon)")
@@ -240,6 +241,14 @@ func run(ctx context.Context, args []string) error {
 
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	if *logLevelFlag != "" {
+		if err := setLogLevel(*logLevelFlag); err != nil {
+			return err
+		}
+	}
+	if traceDiscovery {
+		_ = setLogLevel("debug")
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
@@ -312,11 +321,11 @@ func run(ctx context.Context, args []string) error {
 		defer stopBonjour()
 		go func() {
 			if err := respondDiscovery(discovery, hostFP); ctx.Err() == nil {
-				log.Print(err)
+				logError("discovery listener failed: %v", err)
 				listener.Close()
 			}
 		}()
-		log.Printf("host listening on TCP %s and UDP %s", *port, discoveryPort)
+		logInfo("host listening on TCP %s and UDP %s", *port, discoveryPort)
 		hints := routeHints{openVPN: &linkAddresses{}, bridge: &linkAddresses{}}
 		hints.openVPN.store(runningOpenVPNAddresses(ctx))
 		hints.bridge.store(thunderboltAddresses())
@@ -356,6 +365,16 @@ func run(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Wait briefly at boot in case Smooth.app launches just ahead of local.smooth.pf.
+	if !pfHelperAvailable() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			if pfHelperAvailable() {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 	if !pfHelperAvailable() {
 		return errors.New("pf-helper is not running; run 'smooth install' first to enable transparent .local takeover")
 	}
@@ -364,7 +383,7 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("listen %s:%s: %w", transparentLoopbackIP, transparentListenPort, err)
 	}
 	defer transparentListener.Close()
-	log.Printf("transparent proxy listening on %s:%s (all TCP ports)", transparentLoopbackIP, transparentListenPort)
+	logInfo("transparent proxy listening on %s:%s (all TCP ports)", transparentLoopbackIP, transparentListenPort)
 
 	if len(peerFPs) > 0 {
 		migrateLegacyPeerFiles(*dir, peerFPs[0])
@@ -386,7 +405,7 @@ func run(ctx context.Context, args []string) error {
 			continue
 		}
 		if err := registerLoopbackIP(lb); err != nil {
-			log.Printf("register loopback %s for peer %s: %v", lb, fp, err)
+			logWarn("register loopback %s for peer %s: %v", lb, fp, err)
 			continue
 		}
 		var remote []path
@@ -449,7 +468,7 @@ func run(ctx context.Context, args []string) error {
 			}
 			origIP, origPort, err := lookupOriginalDest(tcpConn)
 			if err != nil {
-				log.Printf("transparent lookup failed for %s: %v", conn.RemoteAddr(), err)
+				logError("transparent lookup failed for %s: %v", conn.RemoteAddr(), err)
 				conn.Close()
 				return
 			}
@@ -458,7 +477,7 @@ func run(ctx context.Context, args []string) error {
 				target = primaryRoutes
 			}
 			if err := target.serve(ctx, socketApplication(tcpConn), origPort); err != nil && ctx.Err() == nil {
-				log.Printf("%s:%d: %v", origIP, origPort, err)
+				logWarn("%s:%d: %v", origIP, origPort, err)
 			}
 		})
 	}()

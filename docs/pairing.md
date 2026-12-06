@@ -56,6 +56,11 @@ sequenceDiagram
 - 文件未变化直接返回缓存的 `*tls.Config`；文件变化时重新解析 `peer.pem` 构建新的 `x509.CertPool` 并原子替换缓存。
 - 因此，通过 `launchd` 常驻运行的 `smooth run -host-only` 在执行 `smooth pair` 配对新设备后立即可用，无需重启。
 
+### 3.3 多对端出站 TLS 指纹强绑定
+虽然多个对端证书都存在同一份 `peer.pem` 中，但 Client 为每个出站对端构建独立的 `pinPeerFingerprint(clientTLS, fp)`（`credentials.go`）：
+- 在 `VerifyPeerCertificate` 回调中严格校验对端实际出示的证书指纹必须等于目标 `fp`；
+- 即使局域网 DHCP 发生 IP 漂移把旧 IP 分配给了另一台已配对设备，也会在 TLS 握手阶段直接拒绝，彻底杜绝多对端串线。
+
 ---
 
 ## 4. 凭据目录收口
@@ -63,4 +68,4 @@ sequenceDiagram
 所有配对产出的文件均以 `0600` 权限保存在同一凭据目录（macOS 默认 `~/Library/Application Support/Smooth/`，目录权限 `0700`）：
 - `cert.pem` / `key.pem`：本机双向对等证书与私钥
 - `peer.pem`：已信任对端证书集合（支持多设备追加）
-- `peers.json`：按 16 位证书指纹索引的对端元数据集合（统一收口 `hostname`、`tailscale`、`openvpn`、`lastRoute`，自动兼容迁移旧版零散文件）
+- `peers.json`：按 16 位证书指纹索引的对端元数据集合（统一收口 `hostname`、`loopback`、`tailscale`、`openvpn`、`lastRoute`；隧道中收到对端新 OpenVPN IP 时自动落盘更新，并自动兼容迁移旧版零散文件）

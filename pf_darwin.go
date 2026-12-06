@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -203,7 +202,7 @@ func (s *pfHelperState) addLoopback(ctx context.Context, ip string) error {
 		if err := loadPFAnchorRules(ctx, s.listenIP, s.targetIPs, s.listenPort); err != nil {
 			return err
 		}
-		log.Printf("pf-helper added loopback %s -> %s:%d", ip, s.listenIP, s.listenPort)
+		logInfo("pf-helper added loopback %s -> %s:%d", ip, s.listenIP, s.listenPort)
 	}
 	return nil
 }
@@ -221,10 +220,10 @@ func (s *pfHelperState) healIfNeeded(ctx context.Context) {
 		_ = ensureLoopbackAlias(ctx, ip)
 	}
 	if err := loadPFAnchorRules(ctx, listenIP, ips, listenPort); err != nil {
-		log.Printf("pf-helper self-heal failed: %v", err)
+		logError("pf-helper self-heal failed: %v", err)
 		return
 	}
-	log.Printf("pf-helper self-healed anchor %s for %v", pfAnchorName, ips)
+	logWarn("pf-helper self-healed anchor %s for %v", pfAnchorName, ips)
 }
 
 // runPFHelper is an internal root daemon (LaunchDaemon) that configures lo0 aliases +
@@ -305,7 +304,7 @@ func runPFHelper(ctx context.Context, args []string) error {
 	stopLn := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stopLn()
 
-	log.Printf("pf-helper active: %s:* -> %s:%d (anchor %s)", *loopbackIP, *loopbackIP, *listenPort, pfAnchorName)
+	logInfo("pf-helper active: %s:* -> %s:%d (anchor %s)", *loopbackIP, *loopbackIP, *listenPort, pfAnchorName)
 
 	for {
 		conn, err := ln.Accept()
@@ -355,7 +354,7 @@ func handlePFHelperConn(ctx context.Context, conn net.Conn, state *pfHelperState
 			return
 		}
 		if err := state.addLoopback(ctx, ip.String()); err != nil {
-			log.Printf("pf-helper add loopback %s failed: %v", ip, err)
+			logError("pf-helper add loopback %s failed: %v", ip, err)
 			_, _ = conn.Write([]byte{0})
 			return
 		}
@@ -469,7 +468,7 @@ func pfHelperPlistContents(gid int) []byte {
 	for _, arg := range []string{installedCommand, "--pf-helper", "-gid", strconv.Itoa(gid)} {
 		tag(arg)
 	}
-	b.WriteString("</array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n")
+	b.WriteString("</array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>3</integer>\n")
 	kv("StandardOutPath", "/Library/Logs/Smooth/pf.log")
 	kv("StandardErrorPath", "/Library/Logs/Smooth/pf.log")
 	b.WriteString("</dict></plist>\n")
@@ -480,6 +479,7 @@ func installPFHelper(ctx context.Context, gid int) error {
 	if err := os.MkdirAll("/Library/Logs/Smooth", 0755); err != nil {
 		return err
 	}
+	rotateLogIfLarge("/Library/Logs/Smooth/pf.log")
 	if err := os.MkdirAll(filepath.Dir(pfHelperPlist), 0755); err != nil {
 		return err
 	}

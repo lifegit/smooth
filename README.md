@@ -42,7 +42,7 @@
 | 命令 | 用途 |
 | --- | --- |
 | `pair` | 一次性 6 位配对码双向配对（免拷证书，自动同步对端 `.local` 主机名与 VPN 地址，支持热生效）。 |
-| `run` | 启动连接器：macOS 默认双向（全端口透明接管对端 `.local` 域名，若需自定义无 `.local` 短名可直接在 `/etc/hosts` 添加 `127.0.0.2 <短名>`）。 |
+| `run` | 启动连接器：macOS 默认双向（全端口透明接管对端 `.local` 域名，支持 `-log-level debug\|info\|warn\|error` 或 `SMOOTH_LOG_LEVEL` 控制日志等级，默认 `info`；无 `.local` 短名可直接在 `/etc/hosts` 添加 `127.0.0.2 <短名>`）。 |
 | `status` | 查看当前接管的 `.local` 别名，以及入站/出站会话的端口、链路和状态。 |
 | `install` | 一键安装全局命令 `/usr/local/bin/smooth` 并启用 macOS 开机自启（含入站守护进程、轻量 `pf` 透明转发助手与登录后 `Smooth.app` 出站代理）。 |
 
